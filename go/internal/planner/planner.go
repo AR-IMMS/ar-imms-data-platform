@@ -199,8 +199,7 @@ func (p *Planner) handleEventMessage(ctx context.Context, msg jetstream.Msg) err
 		}
 		defHashes := DefinitionHashesForStage(p.bundle, task.StageNormalize, normSub)
 		params := map[string]any{
-			"exp_key":     evt.ExperimentKey,
-			"l0_manifest": evt.ManifestDir,
+			"exp_key": evt.ExperimentKey,
 		}
 		tid, err := task.ComputeTaskID(task.StageNormalize, normSub, m.Outputs, defHashes, p.codeVersion, params)
 		if err != nil {

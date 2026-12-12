@@ -1,0 +1,24 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {
+        "metric": {"host_name": "ubuntu-vm", "container_name": "edge-worker"},
+        "values": [[1797033780, "0.42"], [1797033795, "0.98"], [1797033810, "0.99"]]
+      },
+      {
+        "metric": {"host_name": "ubuntu-vm", "container_name": "edge-gateway"},
+        "values": [[1797033780, "0.15"], [1797033795, "0.19"], [1797033810, "0.18"]]
+      },
+      {
+        "metric": {"host_name": "ubuntu-vm", "container_name": "toxiproxy"},
+        "values": [[1797033795, "0.12"]]
+      },
+      {
+        "metric": {"host_name": "ubuntu-vm", "container_name": "edge-loadgen"},
+        "values": [[1797033795, "0.31"]]
+      }
+    ]
+  }
+}

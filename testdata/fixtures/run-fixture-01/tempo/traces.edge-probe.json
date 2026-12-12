@@ -1,0 +1,52 @@
+{
+  "traces": [
+    {
+      "batches": [
+        {
+          "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge-gateway"}}, {"key": "host.name", "value": {"stringValue": "ubuntu-vm"}}]},
+          "scopeSpans": [{
+            "spans": [{
+              "traceId": "trace001",
+              "spanId": "sp001",
+              "name": "GET /api/ping",
+              "kind": "SPAN_KIND_SERVER",
+              "startTimeUnixNano": "1797033795000000000",
+              "endTimeUnixNano": "1797033795271000000",
+              "attributes": [{"key": "http.status_code", "value": {"intValue": 200}}],
+              "status": {"code": "STATUS_CODE_OK"}
+            }]
+          }]
+        },
+        {
+          "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge-worker"}}, {"key": "host.name", "value": {"stringValue": "ubuntu-vm"}}]},
+          "scopeSpans": [{
+            "spans": [
+              {
+                "traceId": "trace001",
+                "spanId": "sp002",
+                "parentSpanId": "sp001",
+                "name": "POST /work",
+                "kind": "SPAN_KIND_SERVER",
+                "startTimeUnixNano": "1797033795010000000",
+                "endTimeUnixNano": "1797033795255000000",
+                "attributes": [{"key": "http.status_code", "value": {"intValue": 200}}],
+                "status": {"code": "STATUS_CODE_OK"}
+              },
+              {
+                "traceId": "trace001",
+                "spanId": "sp999",
+                "parentSpanId": "sp001",
+                "name": "POST /chaos/memory-leak",
+                "kind": "SPAN_KIND_SERVER",
+                "startTimeUnixNano": "1797033796000000000",
+                "endTimeUnixNano": "1797033796005000000",
+                "attributes": [{"key": "http.status_code", "value": {"intValue": 200}}],
+                "status": {"code": "STATUS_CODE_OK"}
+              }
+            ]
+          }]
+        }
+      ]
+    }
+  ]
+}

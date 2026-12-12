@@ -1,0 +1,20 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {
+        "metric": {"host_name": "win-ws01", "os_type": "windows"},
+        "values": [[1797033600, "0.22"], [1797033615, "0.25"], [1797033630, "0.24"]]
+      },
+      {
+        "metric": {"host_name": "ubuntu-vm", "os_type": "linux"},
+        "values": [[1797033600, "0.18"], [1797033615, "0.20"], [1797033630, "0.19"]]
+      },
+      {
+        "metric": {"host_name": "win-ws01", "os_type": "windows", "process_executable_name": "chaos-runner.exe"},
+        "values": [[1797033615, "0.95"]]
+      }
+    ]
+  }
+}

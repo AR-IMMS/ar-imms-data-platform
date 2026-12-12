@@ -1,0 +1,33 @@
+apiVersion: chaos.ar-imms/v1
+kind: Inventory
+metadata:
+  name: dc-cluster-fixture
+hosts:
+  - name: win-ws01
+    labels:
+      role: host
+      os: windows
+      tags: [physical, thermal-capable]
+    telemetry:
+      prometheus_host_label: win-ws01
+  - name: ubuntu-vm
+    labels:
+      role: host
+      os: linux
+      tags: [vm, edge]
+    telemetry:
+      prometheus_host_label: ubuntu-vm
+containers:
+  - name: edge-worker
+    host: ubuntu-vm
+    labels: { role: worker, app: edge-probe }
+  - name: edge-gateway
+    host: ubuntu-vm
+    labels: { role: gateway, app: edge-probe }
+  - name: edge-loadgen
+    host: ubuntu-vm
+    labels: { role: loadgen, app: edge-probe }
+services:
+  - name: toxiproxy
+    host: ubuntu-vm
+    labels: { role: netproxy }

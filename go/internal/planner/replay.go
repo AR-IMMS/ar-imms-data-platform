@@ -1,11 +1,13 @@
 package planner
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
-	"strings"
 
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/bus"
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/config"
@@ -83,6 +85,15 @@ func replayFromRaw(ctx context.Context, store storage.Store, bundle *config.Bund
 		if normSub == "" {
 			continue
 		}
+		if m.Subtype == task.SubtypeChaos {
+			expKeys := chaosExperimentKeysFromL0(ctx, store, m)
+			for _, ek := range expKeys {
+				gk := groupKey{expKey: ek, runID: m.RunID, normSub: normSub}
+				groupedInputs[gk] = append(groupedInputs[gk], m.Outputs...)
+				groupedDirs[gk] = append(groupedDirs[gk], dir)
+			}
+			continue
+		}
 		gk := groupKey{expKey: m.ExperimentKey, runID: m.RunID, normSub: normSub}
 		groupedInputs[gk] = append(groupedInputs[gk], m.Outputs...)
 		groupedDirs[gk] = append(groupedDirs[gk], dir)
@@ -110,14 +121,10 @@ func replayFromRaw(ctx context.Context, store storage.Store, bundle *config.Bund
 	for _, gk := range keys {
 		inputs := groupedInputs[gk]
 		sort.Slice(inputs, func(i, j int) bool { return inputs[i].Path < inputs[j].Path })
-		dirs := groupedDirs[gk]
-		sort.Strings(dirs)
 
 		defHashes := DefinitionHashesForStage(bundle, task.StageNormalize, gk.normSub)
 		params := map[string]any{
-			"exp_key":      gk.expKey,
-			"l0_manifests": strings.Join(dirs, ","),
-			"replayed":     true,
+			"exp_key": gk.expKey,
 		}
 		tid, err := task.ComputeTaskID(task.StageNormalize, gk.normSub, inputs, defHashes, opts.CodeVersion, params)
 		if err != nil {
@@ -140,6 +147,57 @@ func replayFromRaw(ctx context.Context, store storage.Store, bundle *config.Bund
 		res.Enqueued = append(res.Enqueued, env)
 	}
 	return res, nil
+}
+
+func chaosExperimentKeysFromL0(ctx context.Context, store storage.Store, m *storage.Manifest) []string {
+	var gtPath string
+	for _, out := range m.Outputs {
+		if path.Base(out.Path) == "ground-truth.jsonl" {
+			gtPath = out.Path
+			break
+		}
+	}
+	if gtPath == "" {
+		if m.ExperimentKey != "" {
+			return []string{m.ExperimentKey}
+		}
+		return nil
+	}
+	raw, err := store.Read(ctx, gtPath)
+	if err != nil {
+		if m.ExperimentKey != "" {
+			return []string{m.ExperimentKey}
+		}
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			ExperimentID string `json:"experiment_id"`
+		}
+		if json.Unmarshal(line, &rec) != nil || rec.ExperimentID == "" {
+			continue
+		}
+		exp, err := storage.ParseExperimentID(rec.ExperimentID)
+		if err != nil {
+			continue
+		}
+		k := exp.String()
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 && m.ExperimentKey != "" {
+		return []string{m.ExperimentKey}
+	}
+	return out
 }
 
 func replayDownstreamStage(ctx context.Context, store storage.Store, bundle *config.Bundle, pub bus.TaskPublisher, opts ReplayOptions) (ReplayResult, error) {

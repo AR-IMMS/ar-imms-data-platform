@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "run_id": "run-fixture-01",
+  "started_at": "2026-12-12T00:00:00Z",
+  "mode": "fast-demo",
+  "seed": 42,
+  "shuffle": false,
+  "repeat": 1,
+  "dry_run": false,
+  "inventory": "dc-cluster",
+  "planned_order": [
+    "SCN-00/default/r0",
+    "SCN-01/container-throttle/r0",
+    "SCN-02/default/r0",
+    "SCN-05/default/r0"
+  ]
+}

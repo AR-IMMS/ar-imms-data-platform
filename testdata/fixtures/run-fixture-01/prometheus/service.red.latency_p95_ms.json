@@ -1,0 +1,16 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {
+        "metric": {"service": "edge-worker", "host_name": "ubuntu-vm"},
+        "values": [[1797033780, "28.5"], [1797033795, "245.0"], [1797033810, "260.4"]]
+      },
+      {
+        "metric": {"service": "edge-gateway", "host_name": "ubuntu-vm"},
+        "values": [[1797033780, "34.0"], [1797033795, "271.2"], [1797033810, "290.1"]]
+      }
+    ]
+  }
+}

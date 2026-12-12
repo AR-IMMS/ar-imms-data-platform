@@ -1,0 +1,5 @@
+{"at":"2026-12-12T00:00:00Z","run_id":"run-fixture-01","experiment_id":"run-fixture-01/SCN-00/default/r0","scenario_id":"SCN-00","variant":"default","event":"experiment_finished","detail":"completed"}
+{"at":"2026-12-12T00:03:02Z","run_id":"run-fixture-01","experiment_id":"run-fixture-01/SCN-01/container-throttle/r0","scenario_id":"SCN-01","variant":"container-throttle","event":"fault_injected","fault_id":"throttle","fault_type":"container_cpu_throttle"}
+{"at":"2026-12-12T00:04:30Z","run_id":"run-fixture-01","experiment_id":"run-fixture-01/SCN-01/container-throttle/r0","scenario_id":"SCN-01","variant":"container-throttle","event":"fault_reverted","fault_id":"throttle","fault_type":"container_cpu_throttle"}
+{"at":"2026-12-12T00:07:01Z","run_id":"run-fixture-01","experiment_id":"run-fixture-01/SCN-02/default/r0","scenario_id":"SCN-02","variant":"default","event":"fault_injected","fault_id":"leak","fault_type":"worker_memory_leak"}
+{"at":"2026-12-12T00:11:02Z","run_id":"run-fixture-01","experiment_id":"run-fixture-01/SCN-05/default/r0","scenario_id":"SCN-05","variant":"default","event":"fault_injected","fault_id":"thermal-load","fault_type":"host_thermal_load"}

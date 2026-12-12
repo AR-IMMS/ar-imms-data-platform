@@ -1,0 +1,22 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "streams",
+    "result": [
+      {
+        "stream": {"service_name": "edge-worker", "host_name": "ubuntu-vm"},
+        "values": [
+          ["1797033780000000000", "{\"level\":\"info\",\"msg\":\"work item completed\",\"trace_id\":\"trace001\",\"span_id\":\"sp002\"}"],
+          ["1797033795000000000", "{\"level\":\"error\",\"msg\":\"cpu quota exceeded waiting on sandbox\",\"trace_id\":\"trace001\",\"span_id\":\"sp002\"}"],
+          ["1797033796000000000", "{\"level\":\"warn\",\"msg\":\"POST /chaos/latency activated\",\"trace_id\":\"trace999\"}"]
+        ]
+      },
+      {
+        "stream": {"service_name": "toxiproxy", "host_name": "ubuntu-vm"},
+        "values": [
+          ["1797033797000000000", "{\"level\":\"info\",\"msg\":\"added toxic latency_downstream\"}"]
+        ]
+      }
+    ]
+  }
+}

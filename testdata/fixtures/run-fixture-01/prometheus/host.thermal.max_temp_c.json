@@ -1,0 +1,12 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "matrix",
+    "result": [
+      {
+        "metric": {"host_name": "win-ws01"},
+        "values": [[1797034260, "58.2"], [1797034275, "71.4"], [1797034290, "74.0"]]
+      }
+    ]
+  }
+}
