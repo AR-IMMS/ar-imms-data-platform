@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ar-imms.local/contracts/ai-sre/readonly-toolset-v1.schema.json",
+  "title": "AR-IMMS Read-Only AI SRE Toolset Contract v1",
+  "description": "HolmesGPT-style strictly READ_ONLY toolset, coverage/staleness envelope (>90s => stale/missing_data), execution guardrails, and output schema.",
+  "type": "object",
+  "$defs": {
+    "CoverageStatus": {
+      "type": "string",
+      "enum": ["ok", "partial", "stale", "missing_data"]
+    },
+    "CoverageMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "$ref": "#/$defs/CoverageStatus" },
+        "last_sample_at": { "type": ["string", "null"], "format": "date-time" },
+        "staleness_s": { "type": ["number", "null"], "minimum": 0 },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "ToolResponseEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["data", "coverage", "truncated", "query_ref"],
+      "properties": {
+        "data": {},
+        "coverage": { "$ref": "#/$defs/CoverageMetadata" },
+        "truncated": { "type": "boolean" },
+        "query_ref": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AgentGuardrails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["read_only", "max_tool_calls", "max_wall_clock_s", "stale_threshold_s", "allowed_scopes"],
+      "properties": {
+        "read_only": { "const": true },
+        "max_tool_calls": { "type": "integer", "const": 12 },
+        "max_wall_clock_s": { "type": "integer", "const": 60 },
+        "stale_threshold_s": { "type": "integer", "const": 90 },
+        "allowed_scopes": {
+          "type": "array",
+          "items": { "enum": ["incident:read", "telemetry:read", "asset:read", "runbook:read"] }
+        }
+      }
+    },
+    "ToolCallArguments": {
+      "oneOf": [
+        {
+          "title": "get_incident",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_incident" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["incident_id"],
+              "properties": {
+                "incident_id": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_asset_graph",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_asset_graph" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 },
+                "depth": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 },
+                "edge_kinds": {
+                  "type": "array",
+                  "items": { "enum": ["contains", "runs_on", "depends_on", "powered_by", "cooled_by"] }
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_asset_health",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_asset_health" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        {
+          "title": "query_metrics",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "query_metrics" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref", "metric_id", "start", "end"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 },
+                "metric_id": { "type": "string", "minLength": 1, "description": "Must match an approved MetricDefinition ID." },
+                "start": { "type": "string", "format": "date-time" },
+                "end": { "type": "string", "format": "date-time" },
+                "step": { "type": "string", "enum": ["15s", "30s", "60s"], "default": "15s" }
+              }
+            }
+          }
+        },
+        {
+          "title": "query_logs",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "query_logs" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref", "start", "end"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 },
+                "start": { "type": "string", "format": "date-time" },
+                "end": { "type": "string", "format": "date-time" },
+                "contains": { "type": "string", "maxLength": 256 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_log_templates",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_log_templates" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref", "window_minutes"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 },
+                "window_minutes": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 }
+              }
+            }
+          }
+        },
+        {
+          "title": "query_traces",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "query_traces" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["service", "start", "end"],
+              "properties": {
+                "service": { "type": "string", "minLength": 1 },
+                "start": { "type": "string", "format": "date-time" },
+                "end": { "type": "string", "format": "date-time" },
+                "status": { "type": "string", "enum": ["ok", "error"] },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_anomaly_scores",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_anomaly_scores" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_refs", "window_minutes"],
+              "properties": {
+                "asset_refs": { "type": "array", "minItems": 1, "maxItems": 25, "items": { "type": "string" } },
+                "window_minutes": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_rca_ranking",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_rca_ranking" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["incident_id"],
+              "properties": {
+                "incident_id": { "type": "string", "minLength": 1 },
+                "method": { "type": "string", "enum": ["topology_pagerank", "onset_magnitude", "baro"], "default": "topology_pagerank" }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_recent_changes",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_recent_changes" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["asset_ref", "window_minutes"],
+              "properties": {
+                "asset_ref": { "type": "string", "minLength": 1 },
+                "window_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 60 }
+              }
+            }
+          }
+        },
+        {
+          "title": "search_runbooks",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "search_runbooks" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["query"],
+              "properties": {
+                "query": { "type": "string", "minLength": 1 },
+                "asset_type": { "type": "string" },
+                "symptoms": { "type": "array", "items": { "type": "string" } },
+                "k": { "type": "integer", "minimum": 1, "maximum": 5, "default": 3 }
+              }
+            }
+          }
+        },
+        {
+          "title": "get_similar_incidents",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "args"],
+          "properties": {
+            "tool": { "const": "get_similar_incidents" },
+            "args": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["incident_id"],
+              "properties": {
+                "incident_id": { "type": "string", "minLength": 1 },
+                "k": { "type": "integer", "minimum": 1, "maximum": 3, "default": 3 }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "InvestigationReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["investigation_id", "model", "hypotheses", "missing_data", "checklist_draft", "cost", "generated_at"],
+      "properties": {
+        "investigation_id": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "graph_version": { "type": ["string", "null"] },
+        "hypotheses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["root_asset_ref", "confidence", "summary", "evidence_refs"],
+            "properties": {
+              "root_asset_ref": { "type": "string", "minLength": 1 },
+              "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "summary": { "type": "string", "minLength": 1 },
+              "evidence_refs": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+          }
+        },
+        "missing_data": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["asset_ref", "signal", "status"],
+            "properties": {
+              "asset_ref": { "type": "string" },
+              "signal": { "type": "string" },
+              "status": { "type": "string", "enum": ["stale", "missing_data", "partial"] },
+              "staleness_s": { "type": ["number", "null"], "minimum": 0 }
+            }
+          }
+        },
+        "checklist_draft": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["step_id", "title", "risk"],
+            "properties": {
+              "step_id": { "type": "string" },
+              "title": { "type": "string" },
+              "runbook_ref": { "type": ["string", "null"] },
+              "risk": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] }
+            }
+          }
+        },
+        "cost": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool_calls", "prompt_tokens", "completion_tokens", "wall_clock_ms"],
+          "properties": {
+            "tool_calls": { "type": "integer", "minimum": 0, "maximum": 12 },
+            "prompt_tokens": { "type": "integer", "minimum": 0 },
+            "completion_tokens": { "type": "integer", "minimum": 0 },
+            "wall_clock_ms": { "type": "integer", "minimum": 0, "maximum": 60000 }
+          }
+        },
+        "generated_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}
