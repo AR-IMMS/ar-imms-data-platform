@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: go/go.sum
+      - name: Run Go race tests
+        run: |
+          cd go
+          go test -race -count=1 ./...
+      - name: Validate definitions
+        run: make validate
+
+  python-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: go/go.sum
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync Python deps
+        run: cd python && uv sync --frozen
+      - name: Run pytest
+        run: cd python && uv run pytest -v
+      - name: Run import-linter anti-leakage check
+        run: cd python && uv run lint-imports
+
+  e2e-and-compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: go/go.sum
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync Python deps
+        run: cd python && uv sync --frozen
+      - name: Run full local E2E pipeline
+        run: make e2e-local
+      - name: Verify generated quality & evaluation artifacts
+        run: |
+          test -f .local-data/evaluations/quality-run-synth-01/quality.json
+          test -f .local-data/datasets/ds-synth-01/manifest.json
+          test -f .local-data/evaluations/eval-synth-01/report.json
+          test -f .local-data/evaluations/eval-synth-01/report.md
+      - name: Validate Compose configurations
+        run: |
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.observability.yaml config -q
+          docker compose -f compose.cluster.yaml config -q

@@ -27,8 +27,10 @@ DATA_ROOT ?= .local-data
 FIXTURE_DIR ?= testdata/fixtures/run-fixture-01
 RUN_ID ?= run-fixture-01
 SYNTH_RUN_ID ?= run-synth-01
+DATASET_ID ?= ds-synth-01
+EVAL_ID ?= eval-synth-01
 
-.PHONY: help build validate test-go test-go-race test-go-short py-sync test-py lint-arch run-local run-local-p2 replay-normalize check clean
+.PHONY: help build validate test-go test-go-race test-go-short py-sync test-py lint-arch run-local run-local-p2 replay-normalize e2e-local e2e up up-obs down check clean
 
 help:
 	@echo "AR-IMMS Data Platform - Available targets:"
@@ -43,7 +45,12 @@ help:
 	@echo "  make run-local         Run Go L0+L1 ingestion pipeline on $(FIXTURE_DIR)"
 	@echo "  make run-local-p2      Run Python synth + L2/L3a/L3b + quality gates on $(SYNTH_RUN_ID)"
 	@echo "  make replay-normalize  Recompute L1 from L0 for $(RUN_ID) (0 upstream calls)"
-	@echo "  make check             Combo: build + validate + test-go + test-py + lint-arch + run-local + run-local-p2"
+	@echo "  make e2e-local         Full local E2E: Go L0/L1 + Python L2/L3/L4 + AD/RCA report + L0 replay"
+	@echo "  make e2e               Validate Compose stacks + run live JetStream NATS smoke if Docker is running"
+	@echo "  make up                Start standalone NATS JetStream + workers via Compose"
+	@echo "  make up-obs            Start Compose attached to ar-imms_observability network"
+	@echo "  make down              Stop Compose services"
+	@echo "  make check             Combo: build + validate + test-go + test-py + lint-arch + e2e-local"
 	@echo "  make clean             Remove build artifacts (bin/) and local test data ($(DATA_ROOT))"
 
 build:
@@ -81,8 +88,29 @@ run-local-p2:
 replay-normalize: build
 	$(DP_BIN) replay --from-stage normalize --local --run-id $(RUN_ID) --definitions definitions --schemas schemas/definitions --data-root $(DATA_ROOT)
 
-check: build validate test-go test-py lint-arch run-local run-local-p2
-	@echo "All Phase 1 + Phase 2 checks passed."
+e2e-local: run-local run-local-p2 replay-normalize
+	cd python && uv run arimms-dp dataset --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --dataset-id $(DATASET_ID) --run-ids $(SYNTH_RUN_ID) --train-ratio 0.25
+	cd python && uv run arimms-dp evaluate --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --dataset-id $(DATASET_ID) --eval-id $(EVAL_ID)
+
+e2e: build
+	docker compose -f compose.yaml config -q
+	docker compose -f compose.yaml -f compose.observability.yaml config -q
+	docker compose -f compose.cluster.yaml config -q
+	docker compose -f compose.yaml up -d nats --wait
+	$(DP_BIN) provision --nats-url nats://127.0.0.1:4222
+	docker compose -f compose.yaml down -v
+
+up:
+	docker compose -f compose.yaml up -d --build
+
+up-obs:
+	docker compose -f compose.yaml -f compose.observability.yaml up -d --build
+
+down:
+	docker compose -f compose.yaml down
+
+check: build validate test-go test-py lint-arch e2e-local
+	@echo "All Phase 1 + Phase 2 + Phase 3 checks passed."
 
 clean:
 	$(call RM_DIR,bin)
