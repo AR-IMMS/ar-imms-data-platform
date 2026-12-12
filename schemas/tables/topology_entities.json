@@ -1,0 +1,19 @@
+{
+  "table": "topology_entities",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["run_id", "experiment_key", "entity_id"],
+  "columns": [
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "entity_id", "type": "string"},
+    {"name": "kind", "type": "string"},
+    {"name": "host", "type": "string"},
+    {"name": "service", "type": "string"},
+    {"name": "container", "type": "string"},
+    {"name": "os", "type": "string"},
+    {"name": "tags_json", "type": "string"},
+    {"name": "source", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

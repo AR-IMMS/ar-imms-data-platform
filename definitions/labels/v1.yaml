@@ -1,0 +1,27 @@
+apiVersion: dp.ar-imms/v1
+kind: LabelSet
+metadata:
+  id: fault-window
+  version: 1
+spec:
+  include_status: [completed]
+  report_only_status: [effect_not_verified]
+  exclude_status:
+    - contaminated
+    - skipped_unhealthy
+    - aborted
+    - inject_failed
+    - dry_run
+    - reverted_by_recover
+  anomaly_window:
+    start: injected_at
+    end: reverted_at
+  variants:
+    - name: effect
+      start: effect_verified_at
+      end: reverted_at
+      tail: 60s
+  rca_target: root_cause_entity
+  fault_class:
+    cascading_if: "len(affected_entities) > 0"
+    multi_host_if: "len(target_hosts) > 1"

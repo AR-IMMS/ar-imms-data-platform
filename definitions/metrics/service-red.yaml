@@ -1,0 +1,67 @@
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: service.red.rps
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: service
+    key: { service: service, host: host_name }
+  unit: req_per_sec
+  query: |
+    sum by (service, host_name) (rate(traces_spanmetrics_calls_total[{{ .RateWindow }}]))
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: service.red.error_rate
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: service
+    key: { service: service, host: host_name }
+  unit: ratio
+  query: |
+    sum by (service, host_name) (rate(traces_spanmetrics_calls_total{status_code="STATUS_CODE_ERROR"}[{{ .RateWindow }}])) / clamp_min(sum by (service, host_name) (rate(traces_spanmetrics_calls_total[{{ .RateWindow }}])), 1e-9)
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: service.red.latency_p95_ms
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: service
+    key: { service: service, host: host_name }
+  unit: milliseconds
+  query: |
+    histogram_quantile(0.95, sum by (le, service, host_name) (rate(traces_spanmetrics_latency_bucket[{{ .RateWindow }}]))) * 1000
+  required: true
+  aggregation: max
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: service.red.latency_p99_ms
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: service
+    key: { service: service, host: host_name }
+  unit: milliseconds
+  query: |
+    histogram_quantile(0.99, sum by (le, service, host_name) (rate(traces_spanmetrics_latency_bucket[{{ .RateWindow }}]))) * 1000
+  required: false
+  aggregation: max
+  fill: { method: none }

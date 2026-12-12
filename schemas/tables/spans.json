@@ -1,0 +1,25 @@
+{
+  "table": "spans",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["start_ts_ms", "trace_id", "span_id"],
+  "columns": [
+    {"name": "trace_id", "type": "string"},
+    {"name": "span_id", "type": "string"},
+    {"name": "parent_span_id", "type": "string"},
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "service", "type": "string"},
+    {"name": "peer_service", "type": "string"},
+    {"name": "name", "type": "string"},
+    {"name": "kind", "type": "string"},
+    {"name": "start_ts_ms", "type": "int64"},
+    {"name": "end_ts_ms", "type": "int64"},
+    {"name": "duration_ms", "type": "double"},
+    {"name": "status_code", "type": "string"},
+    {"name": "http_status", "type": "int32"},
+    {"name": "entity_id", "type": "string"},
+    {"name": "attributes_json", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

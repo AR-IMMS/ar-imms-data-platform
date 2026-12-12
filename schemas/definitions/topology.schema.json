@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TopologyRules",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": { "const": "dp.ar-imms/v1" },
+    "kind": { "const": "TopologyRules" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entity_id_templates", "label_keys"],
+      "properties": {
+        "entity_id_templates": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "label_keys": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "aliases": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hosts": { "type": "object", "additionalProperties": { "type": "string" } },
+            "services": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "derive_calls_from_spans": { "type": "boolean" }
+      }
+    }
+  }
+}

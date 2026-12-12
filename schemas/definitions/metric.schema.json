@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MetricDefinition",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": { "const": "dp.ar-imms/v1" },
+    "kind": { "const": "MetricDefinition" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "entity", "unit", "query", "required", "aggregation"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "entity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "key"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["host", "container", "service"] },
+            "key": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "unit": { "type": "string", "minLength": 1 },
+        "query": { "type": "string", "minLength": 1 },
+        "applies_to": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "os": { "type": "array", "items": { "type": "string" } },
+            "tags_any": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "required": { "type": "boolean" },
+        "aggregation": { "type": "string", "enum": ["mean", "max", "min", "last", "sum"] },
+        "fill": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method"],
+          "properties": {
+            "method": { "type": "string", "enum": ["none", "ffill"] },
+            "max_steps": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

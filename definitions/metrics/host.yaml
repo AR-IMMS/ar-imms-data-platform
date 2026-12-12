@@ -1,0 +1,170 @@
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.cpu.utilization
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: ratio
+  query: |
+    1 - avg by (host_name, os_type) (rate(system_cpu_time_seconds_total{state="idle"}[{{ .RateWindow }}]))
+  applies_to:
+    os: [windows, linux]
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.cpu.load_1m
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: count
+  query: |
+    avg by (host_name, os_type) (system_cpu_load_average_1m)
+  applies_to:
+    os: [windows, linux]
+  required: false
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.windows.processor_queue_length
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: count
+  query: |
+    max by (host_name) (windows_system_processor_queue_length)
+  applies_to:
+    os: [windows]
+  required: false
+  aggregation: max
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.memory.utilization
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: ratio
+  query: |
+    sum by (host_name, os_type) (system_memory_usage_bytes{state="used"}) / sum by (host_name, os_type) (system_memory_usage_bytes)
+  applies_to:
+    os: [windows, linux]
+  required: true
+  aggregation: mean
+  fill: { method: ffill, max_steps: 2 }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.filesystem.utilization
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: ratio
+  query: |
+    max by (host_name) (system_filesystem_usage_bytes{state="used"} / system_filesystem_usage_bytes)
+  applies_to:
+    os: [windows, linux]
+  required: false
+  aggregation: max
+  fill: { method: ffill, max_steps: 2 }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.disk.io_bytes_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: bytes_per_sec
+  query: |
+    sum by (host_name, direction) (rate(system_disk_io_bytes_total[{{ .RateWindow }}]))
+  applies_to:
+    os: [windows, linux]
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.disk.pending_ops
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: count
+  query: |
+    sum by (host_name) (system_disk_pending_operations)
+  applies_to:
+    os: [windows, linux]
+  required: false
+  aggregation: max
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.network.io_bytes_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: bytes_per_sec
+  query: |
+    sum by (host_name, direction) (rate(system_network_io_bytes_total[{{ .RateWindow }}]))
+  applies_to:
+    os: [windows, linux]
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.network.errors_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: count_per_sec
+  query: |
+    sum by (host_name) (rate(system_network_errors_total[{{ .RateWindow }}]) + rate(system_network_dropped_total[{{ .RateWindow }}]))
+  applies_to:
+    os: [windows, linux]
+  required: false
+  aggregation: sum
+  fill: { method: none }

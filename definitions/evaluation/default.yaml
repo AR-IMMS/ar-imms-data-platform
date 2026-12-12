@@ -1,0 +1,16 @@
+apiVersion: dp.ar-imms/v1
+kind: EvaluationSuite
+metadata:
+  id: default
+  version: 1
+spec:
+  detectors: [robust_zscore, isolation_forest]
+  rca_rankers: [onset_magnitude, topology_pagerank]
+  k_values: [1, 3, 5]
+  slices:
+    - scenario_id
+    - fault_type
+    - cascading
+    - host_scope
+    - os
+    - effect_not_verified

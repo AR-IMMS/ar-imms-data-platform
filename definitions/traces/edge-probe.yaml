@@ -1,0 +1,11 @@
+apiVersion: dp.ar-imms/v1
+kind: TraceQueryDefinition
+metadata:
+  id: traces.edge-probe
+  version: 1
+spec:
+  source: tempo
+  services: [edge-gateway, edge-worker]
+  sampling:
+    strategy: deterministic_hash
+    max_traces: 500

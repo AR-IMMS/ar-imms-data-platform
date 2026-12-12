@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvaluationSuite",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": { "const": "dp.ar-imms/v1" },
+    "kind": { "const": "EvaluationSuite" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["detectors", "rca_rankers", "k_values", "slices"],
+      "properties": {
+        "detectors": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "rca_rankers": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "k_values": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 1 } },
+        "slices": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

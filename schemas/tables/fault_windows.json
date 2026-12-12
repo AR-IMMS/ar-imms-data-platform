@@ -1,0 +1,19 @@
+{
+  "table": "fault_windows",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["run_id", "experiment_key", "fault_id"],
+  "columns": [
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "fault_id", "type": "string"},
+    {"name": "fault_type", "type": "string"},
+    {"name": "target_hosts_json", "type": "string"},
+    {"name": "requested_at_ms", "type": "int64"},
+    {"name": "injected_at_ms", "type": "int64"},
+    {"name": "effect_verified_at_ms", "type": "int64"},
+    {"name": "reverted_at_ms", "type": "int64"},
+    {"name": "status", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "table": "topology_edges",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["run_id", "experiment_key", "src_entity_id", "dst_entity_id", "kind"],
+  "columns": [
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "src_entity_id", "type": "string"},
+    {"name": "dst_entity_id", "type": "string"},
+    {"name": "kind", "type": "string"},
+    {"name": "weight", "type": "double"},
+    {"name": "evidence", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

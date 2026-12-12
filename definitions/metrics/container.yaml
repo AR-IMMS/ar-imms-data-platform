@@ -1,0 +1,101 @@
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.cpu.utilization
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: ratio
+  query: |
+    avg by (host_name, container_name) (container_cpu_utilization_ratio)
+  required: true
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.memory.utilization
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: ratio
+  query: |
+    max by (host_name, container_name) (container_memory_percent_ratio)
+  required: true
+  aggregation: max
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.memory.rss_bytes
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: bytes
+  query: |
+    max by (host_name, container_name) (container_memory_rss_bytes)
+  required: true
+  aggregation: max
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.blockio.bytes_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: bytes_per_sec
+  query: |
+    sum by (host_name, container_name) (rate(container_blockio_io_service_bytes_recursive_total[{{ .RateWindow }}]))
+  required: false
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.network.rx_bytes_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: bytes_per_sec
+  query: |
+    sum by (host_name, container_name) (rate(container_network_io_usage_rx_bytes_total[{{ .RateWindow }}]))
+  required: false
+  aggregation: mean
+  fill: { method: none }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: container.network.tx_bytes_per_sec
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: container
+    key: { host: host_name, container: container_name }
+  unit: bytes_per_sec
+  query: |
+    sum by (host_name, container_name) (rate(container_network_io_usage_tx_bytes_total[{{ .RateWindow }}]))
+  required: false
+  aggregation: mean
+  fill: { method: none }

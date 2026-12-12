@@ -1,0 +1,20 @@
+apiVersion: dp.ar-imms/v1
+kind: TopologyRules
+metadata:
+  id: default
+  version: 1
+spec:
+  entity_id_templates:
+    host: "host:{host}"
+    container: "container:{host}:{container}"
+    service: "service:{service}"
+  label_keys:
+    host: [host_name, host.name, host]
+    container: [container_name, container.name, container]
+    service: [service, service_name, service.name]
+    os: [os_type, os.type, os]
+  aliases:
+    hosts:
+      local: win-ws01
+    services: {}
+  derive_calls_from_spans: true

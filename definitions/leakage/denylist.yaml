@@ -1,0 +1,30 @@
+apiVersion: dp.ar-imms/v1
+kind: LeakageDenylist
+metadata:
+  id: default
+  version: 1
+spec:
+  metrics:
+    label_matchers:
+      - 'process_executable_name=~"chaos-runner.*"'
+      - 'container_name=~"toxiproxy.*"'
+      - 'service=~"toxiproxy.*"'
+      - 'container_name=~"edge-loadgen.*"'
+  logs:
+    body_regex:
+      - '/chaos/(latency|memory-leak|disk)'
+      - 'toxic'
+    services:
+      - toxiproxy
+      - edge-loadgen
+  spans:
+    name_regex:
+      - '^(POST|DELETE|GET) /chaos/'
+    services:
+      - toxiproxy
+      - edge-loadgen
+  entities:
+    exclude_kinds: []
+    exclude_names:
+      - toxiproxy
+      - edge-loadgen

@@ -1,0 +1,24 @@
+apiVersion: dp.ar-imms/v1
+kind: FeatureSet
+metadata:
+  id: base
+  version: 1
+spec:
+  step: 15s
+  causal: true
+  inputs:
+    metrics: ["host.*", "container.*", "service.*"]
+    log_counts: true
+    span_red: true
+  transforms:
+    - op: value
+    - op: rolling_mean
+      windows: [1m, 5m]
+    - op: rolling_std
+      windows: [5m]
+    - op: robust_zscore
+      window: 10m
+    - op: delta
+      lags: [1, 4]
+    - op: missing_mask
+  plugins: []

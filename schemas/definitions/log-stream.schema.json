@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LogStreamDefinition",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": { "const": "dp.ar-imms/v1" },
+    "kind": { "const": "LogStreamDefinition" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "selector", "entity", "parse", "templates"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "selector": { "type": "string", "minLength": 1 },
+        "entity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "key"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["host", "container", "service"] },
+            "key": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "parse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format", "fields"],
+          "properties": {
+            "format": { "type": "string", "enum": ["json", "text"] },
+            "fields": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "templates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["miner", "id_strategy"],
+          "properties": {
+            "miner": { "type": "string", "enum": ["drain3"] },
+            "id_strategy": { "const": "sha256_12" },
+            "sim_th": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "depth": { "type": "integer", "minimum": 2 }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Build & runtime outputs
+bin/
+data/
+.local-data/
+*.exe
+*.tmp-*
+*.out
+coverage.txt
+
+# Environment & secrets
+.env
+.env.local
+
+# Python (Phase 2+)
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.DS_Store
+Thumbs.db

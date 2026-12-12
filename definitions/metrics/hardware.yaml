@@ -1,0 +1,75 @@
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.thermal.max_temp_c
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: celsius
+  query: |
+    max by (host_name) ({__name__=~"(lhm_.*temperature.*|node_hwmon_temp_celsius|node_thermal_zone_temp)"})
+  applies_to:
+    tags_any: [thermal-capable]
+  required: false
+  aggregation: max
+  fill: { method: ffill, max_steps: 2 }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.hardware.fan_rpm
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: rpm
+  query: |
+    max by (host_name) ({__name__=~"(lhm_.*fan.*|node_hwmon_fan_rpm)"})
+  applies_to:
+    tags_any: [thermal-capable]
+  required: false
+  aggregation: max
+  fill: { method: ffill, max_steps: 2 }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.hardware.power_watt
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: watt
+  query: |
+    max by (host_name) ({__name__=~"(lhm_.*power.*|node_hwmon_power_watt)"})
+  applies_to:
+    tags_any: [thermal-capable]
+  required: false
+  aggregation: mean
+  fill: { method: ffill, max_steps: 2 }
+---
+apiVersion: dp.ar-imms/v1
+kind: MetricDefinition
+metadata:
+  id: host.hardware.voltage_v
+  version: 1
+spec:
+  source: prometheus
+  entity:
+    kind: host
+    key: { host: host_name }
+  unit: volt
+  query: |
+    mean by (host_name) ({__name__=~"(lhm_.*voltage.*|node_hwmon_in_volts)"})
+  applies_to:
+    tags_any: [thermal-capable]
+  required: false
+  aggregation: mean
+  fill: { method: ffill, max_steps: 2 }

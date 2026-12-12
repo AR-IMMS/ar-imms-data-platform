@@ -1,0 +1,22 @@
+apiVersion: dp.ar-imms/v1
+kind: LogStreamDefinition
+metadata:
+  id: logs.edge-probe
+  version: 1
+spec:
+  source: loki
+  selector: '{service_name=~"edge-gateway|edge-worker"}'
+  entity:
+    kind: service
+    key: { service: service_name, host: host_name }
+  parse:
+    format: json
+    fields:
+      severity: level
+      trace_id: trace_id
+      span_id: span_id
+  templates:
+    miner: drain3
+    id_strategy: sha256_12
+    sim_th: 0.4
+    depth: 4

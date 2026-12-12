@@ -1,0 +1,21 @@
+{
+  "table": "metrics",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["ts_ms", "entity_id", "metric_id", "source_series_hash"],
+  "columns": [
+    {"name": "ts_ms", "type": "int64"},
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "entity_id", "type": "string"},
+    {"name": "entity_kind", "type": "string"},
+    {"name": "host", "type": "string"},
+    {"name": "service", "type": "string"},
+    {"name": "container", "type": "string"},
+    {"name": "metric_id", "type": "string"},
+    {"name": "value", "type": "double"},
+    {"name": "source_series_hash", "type": "string"},
+    {"name": "labels_json", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

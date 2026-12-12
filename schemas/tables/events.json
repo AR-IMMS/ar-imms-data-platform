@@ -1,0 +1,18 @@
+{
+  "table": "events",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["ts_ms", "run_id", "experiment_key", "event"],
+  "columns": [
+    {"name": "ts_ms", "type": "int64"},
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "scenario_id", "type": "string"},
+    {"name": "variant", "type": "string"},
+    {"name": "event", "type": "string"},
+    {"name": "fault_id", "type": "string"},
+    {"name": "fault_type", "type": "string"},
+    {"name": "detail", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}

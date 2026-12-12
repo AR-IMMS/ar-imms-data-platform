@@ -1,0 +1,33 @@
+{
+  "table": "ground_truth",
+  "layer": "L1_normalized",
+  "schema_version": "1.0",
+  "sort_keys": ["run_id", "experiment_key"],
+  "columns": [
+    {"name": "run_id", "type": "string"},
+    {"name": "experiment_key", "type": "string"},
+    {"name": "scenario_id", "type": "string"},
+    {"name": "variant", "type": "string"},
+    {"name": "repeat_index", "type": "int32"},
+    {"name": "mode", "type": "string"},
+    {"name": "seed", "type": "int64"},
+    {"name": "fault_type", "type": "string"},
+    {"name": "status", "type": "string"},
+    {"name": "requested_at_ms", "type": "int64"},
+    {"name": "injected_at_ms", "type": "int64"},
+    {"name": "effect_verified_at_ms", "type": "int64"},
+    {"name": "reverted_at_ms", "type": "int64"},
+    {"name": "baseline_start_ms", "type": "int64"},
+    {"name": "baseline_end_ms", "type": "int64"},
+    {"name": "fault_start_ms", "type": "int64"},
+    {"name": "fault_end_ms", "type": "int64"},
+    {"name": "recovery_start_ms", "type": "int64"},
+    {"name": "recovery_end_ms", "type": "int64"},
+    {"name": "root_cause_entity_id", "type": "string"},
+    {"name": "affected_entity_ids_json", "type": "string"},
+    {"name": "expected_symptoms_json", "type": "string"},
+    {"name": "remediable_by_json", "type": "string"},
+    {"name": "target_hosts_json", "type": "string"},
+    {"name": "schema_version", "type": "string"}
+  ]
+}
