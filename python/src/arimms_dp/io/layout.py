@@ -61,3 +61,11 @@ def labels_dir(label_set_id: str, short8: str, exp: ExperimentKey) -> str:
 
 def quality_report_path(run_id: str) -> str:
     return f"evaluations/quality-{run_id}/quality.json"
+
+
+def dataset_dir(dataset_id: str) -> str:
+    return f"datasets/{dataset_id}"
+
+
+def evaluation_dir(eval_id: str) -> str:
+    return f"evaluations/{eval_id}"
