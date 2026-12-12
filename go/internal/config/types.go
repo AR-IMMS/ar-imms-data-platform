@@ -160,8 +160,9 @@ type TopologySpec struct {
 
 // TopologyAliases maps inventory names to telemetry labels.
 type TopologyAliases struct {
-	Hosts    map[string]string `yaml:"hosts,omitempty" json:"hosts,omitempty"`
-	Services map[string]string `yaml:"services,omitempty" json:"services,omitempty"`
+	Hosts      map[string]string `yaml:"hosts,omitempty" json:"hosts,omitempty"`
+	Containers map[string]string `yaml:"containers,omitempty" json:"containers,omitempty"`
+	Services   map[string]string `yaml:"services,omitempty" json:"services,omitempty"`
 }
 
 // LeakageDenylist defines chaos-tooling fingerprints dropped at L0 -> L1 normalization.

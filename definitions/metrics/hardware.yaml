@@ -67,7 +67,7 @@ spec:
     key: { host: host_name }
   unit: volt
   query: |
-    mean by (host_name) ({__name__=~"(lhm_.*voltage.*|node_hwmon_in_volts)"})
+    avg by (host_name) ({__name__=~"(lhm_.*voltage.*|node_hwmon_in_volts)"})
   applies_to:
     tags_any: [thermal-capable]
   required: false

@@ -16,5 +16,8 @@ spec:
   aliases:
     hosts:
       local: win-ws01
+    containers:
+      ar-imms-edge-probe-edge-worker-1: edge-worker
+      ar-imms-edge-probe-edge-gateway-1: edge-gateway
     services: {}
   derive_calls_from_spans: true

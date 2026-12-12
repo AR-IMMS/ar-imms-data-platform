@@ -7,9 +7,10 @@ spec:
   metrics:
     label_matchers:
       - 'process_executable_name=~"chaos-runner.*"'
-      - 'container_name=~"toxiproxy.*"'
-      - 'service=~"toxiproxy.*"'
-      - 'container_name=~"edge-loadgen.*"'
+      - 'container_name=~".*toxiproxy.*"'
+      - 'service=~".*toxiproxy.*"'
+      - 'container_name=~".*edge-loadgen.*"'
+      - 'service=~".*edge-loadgen.*"'
   logs:
     body_regex:
       - '/chaos/(latency|memory-leak|disk)'

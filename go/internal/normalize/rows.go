@@ -64,31 +64,31 @@ type SpanRow struct {
 
 // GroundTruthRow matches schemas/tables/ground_truth.json.
 type GroundTruthRow struct {
-	RunID                  string `parquet:"run_id"`
-	ExperimentKey          string `parquet:"experiment_key"`
-	ScenarioID             string `parquet:"scenario_id"`
-	Variant                string `parquet:"variant"`
-	RepeatIndex            int32  `parquet:"repeat_index"`
-	Mode                   string `parquet:"mode"`
-	Seed                   int64  `parquet:"seed"`
-	FaultType              string `parquet:"fault_type"`
-	Status                 string `parquet:"status"`
-	RequestedAtMs          int64  `parquet:"requested_at_ms"`
-	InjectedAtMs           int64  `parquet:"injected_at_ms"`
-	EffectVerifiedAtMs     int64  `parquet:"effect_verified_at_ms"`
-	RevertedAtMs           int64  `parquet:"reverted_at_ms"`
-	BaselineStartMs        int64  `parquet:"baseline_start_ms"`
-	BaselineEndMs          int64  `parquet:"baseline_end_ms"`
-	FaultStartMs           int64  `parquet:"fault_start_ms"`
-	FaultEndMs             int64  `parquet:"fault_end_ms"`
-	RecoveryStartMs        int64  `parquet:"recovery_start_ms"`
-	RecoveryEndMs          int64  `parquet:"recovery_end_ms"`
-	RootCauseEntityID      string `parquet:"root_cause_entity_id"`
-	AffectedEntityIDsJSON  string `parquet:"affected_entity_ids_json"`
-	ExpectedSymptomsJSON   string `parquet:"expected_symptoms_json"`
-	RemediableByJSON       string `parquet:"remediable_by_json"`
-	TargetHostsJSON        string `parquet:"target_hosts_json"`
-	SchemaVersion          string `parquet:"schema_version"`
+	RunID                 string `parquet:"run_id"`
+	ExperimentKey         string `parquet:"experiment_key"`
+	ScenarioID            string `parquet:"scenario_id"`
+	Variant               string `parquet:"variant"`
+	RepeatIndex           int32  `parquet:"repeat_index"`
+	Mode                  string `parquet:"mode"`
+	Seed                  int64  `parquet:"seed"`
+	FaultType             string `parquet:"fault_type"`
+	Status                string `parquet:"status"`
+	RequestedAtMs         int64  `parquet:"requested_at_ms"`
+	InjectedAtMs          int64  `parquet:"injected_at_ms"`
+	EffectVerifiedAtMs    int64  `parquet:"effect_verified_at_ms"`
+	RevertedAtMs          int64  `parquet:"reverted_at_ms"`
+	BaselineStartMs       int64  `parquet:"baseline_start_ms"`
+	BaselineEndMs         int64  `parquet:"baseline_end_ms"`
+	FaultStartMs          int64  `parquet:"fault_start_ms"`
+	FaultEndMs            int64  `parquet:"fault_end_ms"`
+	RecoveryStartMs       int64  `parquet:"recovery_start_ms"`
+	RecoveryEndMs         int64  `parquet:"recovery_end_ms"`
+	RootCauseEntityID     string `parquet:"root_cause_entity_id"`
+	AffectedEntityIDsJSON string `parquet:"affected_entity_ids_json"`
+	ExpectedSymptomsJSON  string `parquet:"expected_symptoms_json"`
+	RemediableByJSON      string `parquet:"remediable_by_json"`
+	TargetHostsJSON       string `parquet:"target_hosts_json"`
+	SchemaVersion         string `parquet:"schema_version"`
 }
 
 // FaultWindowRow matches schemas/tables/fault_windows.json.
@@ -193,6 +193,37 @@ func (er EntityResolver) ResolveHostAlias(h string) string {
 	return h
 }
 
+// ResolveContainerAlias maps compose/runtime container names to logical topology container names.
+func (er EntityResolver) ResolveContainerAlias(c string) string {
+	if c == "" {
+		return ""
+	}
+	if er.rules.Spec.Aliases.Containers != nil {
+		if mapped, ok := er.rules.Spec.Aliases.Containers[c]; ok && mapped != "" {
+			return mapped
+		}
+	}
+	return c
+}
+
+// WithHostAliases returns a copy of EntityResolver with extra host aliases merged in.
+func (er EntityResolver) WithHostAliases(extra map[string]string) EntityResolver {
+	if len(extra) == 0 {
+		return er
+	}
+	merged := make(map[string]string, len(er.rules.Spec.Aliases.Hosts)+len(extra))
+	for k, v := range er.rules.Spec.Aliases.Hosts {
+		merged[k] = v
+	}
+	for k, v := range extra {
+		if v != "" {
+			merged[k] = v
+		}
+	}
+	er.rules.Spec.Aliases.Hosts = merged
+	return er
+}
+
 func (er EntityResolver) ResolveServiceAlias(s string) string {
 	if s == "" {
 		return ""
@@ -216,6 +247,7 @@ func (er EntityResolver) FirstLabel(labels map[string]string, role string) strin
 
 func (er EntityResolver) FormatEntityID(kind, host, container, service string) string {
 	host = er.ResolveHostAlias(host)
+	container = er.ResolveContainerAlias(container)
 	service = er.ResolveServiceAlias(service)
 	if tmpl, ok := er.rules.Spec.EntityIDTemplates[kind]; ok && tmpl != "" {
 		out := strings.NewReplacer("{host}", host, "{container}", container, "{service}", service).Replace(tmpl)

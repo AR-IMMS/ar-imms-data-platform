@@ -93,6 +93,21 @@ func NormalizeChaos(
 		}
 	}
 
+	var inv chaosInventory
+	var hasInv bool
+	if len(invBytes) > 0 {
+		if err := yaml.Unmarshal(invBytes, &inv); err == nil {
+			hasInv = true
+			invHosts := make(map[string]string, len(inv.Hosts))
+			for _, h := range inv.Hosts {
+				if h.Name != "" && h.Telemetry.PrometheusHostLabel != "" {
+					invHosts[h.Name] = h.Telemetry.PrometheusHostLabel
+				}
+			}
+			resolver = resolver.WithHostAliases(invHosts)
+		}
+	}
+
 	var gtRows []GroundTruthRow
 	var fwRows []FaultWindowRow
 	var gteRows []GTEntityRow
@@ -245,90 +260,87 @@ func NormalizeChaos(
 
 	var topoEntities []TopologyEntityRow
 	var topoEdges []TopologyEdgeRow
-	if len(invBytes) > 0 {
-		var inv chaosInventory
-		if err := yaml.Unmarshal(invBytes, &inv); err == nil {
-			for _, h := range inv.Hosts {
-				hostName := h.Telemetry.PrometheusHostLabel
-				if hostName == "" {
-					hostName = resolver.ResolveHostAlias(h.Name)
-				}
-				if deny.DropEntity("host", hostName) {
-					continue
-				}
-				osStr, _ := h.Labels["os"].(string)
-				tags := extractStringSlice(h.Labels["tags"])
-				topoEntities = append(topoEntities, TopologyEntityRow{
-					RunID:         exp.RunID,
-					ExperimentKey: exp.String(),
-					EntityID:      resolver.FormatEntityID("host", hostName, "", ""),
-					Kind:          "host",
-					Host:          hostName,
-					OS:            osStr,
-					TagsJSON:      mustJSON(tags),
-					Source:        "inventory",
-					SchemaVersion: SchemaVersion,
-				})
+	if hasInv {
+		for _, h := range inv.Hosts {
+			hostName := h.Telemetry.PrometheusHostLabel
+			if hostName == "" {
+				hostName = resolver.ResolveHostAlias(h.Name)
 			}
-			for _, c := range inv.Containers {
-				hostName := resolver.ResolveHostAlias(c.Host)
-				if deny.DropEntity("container", c.Name) {
-					continue
-				}
-				cid := resolver.FormatEntityID("container", hostName, c.Name, "")
-				hid := resolver.FormatEntityID("host", hostName, "", "")
-				tags := extractStringSlice(c.Labels["tags"])
-				topoEntities = append(topoEntities, TopologyEntityRow{
-					RunID:         exp.RunID,
-					ExperimentKey: exp.String(),
-					EntityID:      cid,
-					Kind:          "container",
-					Host:          hostName,
-					Container:     c.Name,
-					TagsJSON:      mustJSON(tags),
-					Source:        "inventory",
-					SchemaVersion: SchemaVersion,
-				})
-				topoEdges = append(topoEdges, TopologyEdgeRow{
-					RunID:         exp.RunID,
-					ExperimentKey: exp.String(),
-					SrcEntityID:   cid,
-					DstEntityID:   hid,
-					Kind:          "runs_on",
-					Weight:        1.0,
-					Evidence:      "inventory",
-					SchemaVersion: SchemaVersion,
-				})
+			if deny.DropEntity("host", hostName) {
+				continue
 			}
-			for _, s := range inv.Services {
-				hostName := resolver.ResolveHostAlias(s.Host)
-				if deny.DropEntity("service", s.Name) {
-					continue
-				}
-				sid := resolver.FormatEntityID("service", hostName, "", s.Name)
-				hid := resolver.FormatEntityID("host", hostName, "", "")
-				topoEntities = append(topoEntities, TopologyEntityRow{
-					RunID:         exp.RunID,
-					ExperimentKey: exp.String(),
-					EntityID:      sid,
-					Kind:          "service",
-					Host:          hostName,
-					Service:       s.Name,
-					TagsJSON:      "[]",
-					Source:        "inventory",
-					SchemaVersion: SchemaVersion,
-				})
-				topoEdges = append(topoEdges, TopologyEdgeRow{
-					RunID:         exp.RunID,
-					ExperimentKey: exp.String(),
-					SrcEntityID:   sid,
-					DstEntityID:   hid,
-					Kind:          "runs_on",
-					Weight:        1.0,
-					Evidence:      "inventory",
-					SchemaVersion: SchemaVersion,
-				})
+			osStr, _ := h.Labels["os"].(string)
+			tags := extractStringSlice(h.Labels["tags"])
+			topoEntities = append(topoEntities, TopologyEntityRow{
+				RunID:         exp.RunID,
+				ExperimentKey: exp.String(),
+				EntityID:      resolver.FormatEntityID("host", hostName, "", ""),
+				Kind:          "host",
+				Host:          hostName,
+				OS:            osStr,
+				TagsJSON:      mustJSON(tags),
+				Source:        "inventory",
+				SchemaVersion: SchemaVersion,
+			})
+		}
+		for _, c := range inv.Containers {
+			hostName := resolver.ResolveHostAlias(c.Host)
+			if deny.DropEntity("container", c.Name) {
+				continue
 			}
+			cid := resolver.FormatEntityID("container", hostName, c.Name, "")
+			hid := resolver.FormatEntityID("host", hostName, "", "")
+			tags := extractStringSlice(c.Labels["tags"])
+			topoEntities = append(topoEntities, TopologyEntityRow{
+				RunID:         exp.RunID,
+				ExperimentKey: exp.String(),
+				EntityID:      cid,
+				Kind:          "container",
+				Host:          hostName,
+				Container:     c.Name,
+				TagsJSON:      mustJSON(tags),
+				Source:        "inventory",
+				SchemaVersion: SchemaVersion,
+			})
+			topoEdges = append(topoEdges, TopologyEdgeRow{
+				RunID:         exp.RunID,
+				ExperimentKey: exp.String(),
+				SrcEntityID:   cid,
+				DstEntityID:   hid,
+				Kind:          "runs_on",
+				Weight:        1.0,
+				Evidence:      "inventory",
+				SchemaVersion: SchemaVersion,
+			})
+		}
+		for _, s := range inv.Services {
+			hostName := resolver.ResolveHostAlias(s.Host)
+			if deny.DropEntity("service", s.Name) {
+				continue
+			}
+			sid := resolver.FormatEntityID("service", hostName, "", s.Name)
+			hid := resolver.FormatEntityID("host", hostName, "", "")
+			topoEntities = append(topoEntities, TopologyEntityRow{
+				RunID:         exp.RunID,
+				ExperimentKey: exp.String(),
+				EntityID:      sid,
+				Kind:          "service",
+				Host:          hostName,
+				Service:       s.Name,
+				TagsJSON:      "[]",
+				Source:        "inventory",
+				SchemaVersion: SchemaVersion,
+			})
+			topoEdges = append(topoEdges, TopologyEdgeRow{
+				RunID:         exp.RunID,
+				ExperimentKey: exp.String(),
+				SrcEntityID:   sid,
+				DstEntityID:   hid,
+				Kind:          "runs_on",
+				Weight:        1.0,
+				Evidence:      "inventory",
+				SchemaVersion: SchemaVersion,
+			})
 		}
 	}
 

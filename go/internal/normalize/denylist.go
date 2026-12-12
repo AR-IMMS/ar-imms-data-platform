@@ -9,10 +9,10 @@ import (
 )
 
 type compiledLabelMatcher struct {
-	key    string
-	op     string // =, !=, =~, !~
-	exact  string
-	regex  *regexp.Regexp
+	key   string
+	op    string // =, !=, =~, !~
+	exact string
+	regex *regexp.Regexp
 }
 
 // Denylist evaluates config.LeakageDenylist rules during L0 -> L1 normalization.

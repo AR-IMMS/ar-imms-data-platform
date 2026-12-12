@@ -121,3 +121,15 @@ def test_drain3_template_ids_are_order_invariant_hashes() -> None:
     for tid in map_a.values():
         assert len(tid) == 12
         int(tid, 16)  # valid lowercase hex
+
+
+def test_drain3_masks_url_host_against_toxiproxy_leakage() -> None:
+    logs = [
+        json.dumps({"level": "error", "msg": 'worker call failed: Post "http://toxiproxy:18081/work": read tcp 172.18.0.4:1234->172.18.0.3:18081: read: connection reset by peer'}),
+        json.dumps({"level": "error", "msg": 'worker call failed: Post "http://edge-worker:8081/work": read tcp 172.18.0.4:5678->172.18.0.2:8081: read: connection reset by peer'}),
+    ]
+    mined = mine_templates_invariant(logs)
+    assert len(mined) == 2
+    assert mined[0].template_id == mined[1].template_id
+    assert "toxiproxy" not in mined[0].pattern.lower()
+    assert "<URL_HOST>" in mined[0].pattern

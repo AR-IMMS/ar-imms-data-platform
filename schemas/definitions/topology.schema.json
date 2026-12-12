@@ -34,6 +34,7 @@
           "additionalProperties": false,
           "properties": {
             "hosts": { "type": "object", "additionalProperties": { "type": "string" } },
+            "containers": { "type": "object", "additionalProperties": { "type": "string" } },
             "services": { "type": "object", "additionalProperties": { "type": "string" } }
           }
         },

@@ -78,7 +78,7 @@ func NormalizeMetrics(
 		for _, series := range resp.Data.Result {
 			labels := series.Metric
 			host := resolver.ResolveHostAlias(resolver.FirstLabel(labels, "host"))
-			container := resolver.FirstLabel(labels, "container")
+			container := resolver.ResolveContainerAlias(resolver.FirstLabel(labels, "container"))
 			service := resolver.ResolveServiceAlias(resolver.FirstLabel(labels, "service"))
 
 			kind := "host"

@@ -44,7 +44,7 @@ spec:
     key: { host: host_name, container: container_name }
   unit: bytes
   query: |
-    max by (host_name, container_name) (container_memory_rss_bytes)
+    max by (host_name, container_name) (container_memory_rss_bytes or container_memory_usage_total_bytes)
   required: true
   aggregation: max
   fill: { method: none }

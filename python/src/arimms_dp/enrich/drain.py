@@ -47,6 +47,7 @@ def build_drain_miner(sim_th: float = 0.4, depth: int = 4) -> TemplateMiner:
     cfg.drain_depth = depth
     cfg.drain_max_children = 100
     cfg.masking_instructions = [
+        MaskingInstruction(r"https?://[A-Za-z0-9._-]+(?::\d+)?", "URL_HOST"),
         MaskingInstruction(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "UUID"),
         MaskingInstruction(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "IP"),
         MaskingInstruction(r"\b0x[0-9a-fA-F]+\b", "HEX"),
