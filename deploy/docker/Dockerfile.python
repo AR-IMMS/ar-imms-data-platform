@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.16 /uv /usr/local/bin/uv
+
+WORKDIR /app
+COPY python/pyproject.toml python/uv.lock ./python/
+COPY python/src ./python/src
+RUN cd python && uv sync --frozen --no-dev
+
+COPY definitions ./definitions
+COPY schemas ./schemas
+
+ENV PATH="/app/python/.venv/bin:${PATH}"
+ENTRYPOINT ["arimms-dp"]

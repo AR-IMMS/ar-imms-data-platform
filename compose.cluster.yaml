@@ -1,0 +1,38 @@
+# 3-node NATS JetStream cluster overlay (R3 replication ready)
+name: ar-imms-dp-cluster
+
+services:
+  nats-1:
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-1.conf"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - ./deploy/nats/cluster/nats-1.conf:/etc/nats/nats-1.conf:ro
+      - nats-1-data:/data/nats
+    networks: [dp-cluster-net]
+
+  nats-2:
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-2.conf"]
+    volumes:
+      - ./deploy/nats/cluster/nats-2.conf:/etc/nats/nats-2.conf:ro
+      - nats-2-data:/data/nats
+    networks: [dp-cluster-net]
+
+  nats-3:
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-3.conf"]
+    volumes:
+      - ./deploy/nats/cluster/nats-3.conf:/etc/nats/nats-3.conf:ro
+      - nats-3-data:/data/nats
+    networks: [dp-cluster-net]
+
+networks:
+  dp-cluster-net: {}
+
+volumes:
+  nats-1-data: {}
+  nats-2-data: {}
+  nats-3-data: {}
