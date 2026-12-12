@@ -13,14 +13,16 @@ import (
 
 // ExperimentState tracks per-experiment pipeline progress in KV dp_task_state.
 type ExperimentState struct {
-	RunID          string            `json:"run_id"`
-	ExperimentKey  string            `json:"experiment_key"`
-	WindowStart    time.Time         `json:"window_start"`
-	WindowEnd      time.Time         `json:"window_end"`
-	Completed      map[string]bool   `json:"completed"`
-	ManifestDirs   map[string]string `json:"manifest_dirs"`
-	LabelsEnqueued bool              `json:"labels_enqueued"`
-	AlignEnqueued  bool              `json:"align_enqueued"`
+	RunID            string            `json:"run_id"`
+	ExperimentKey    string            `json:"experiment_key"`
+	WindowStart      time.Time         `json:"window_start"`
+	WindowEnd        time.Time         `json:"window_end"`
+	Completed        map[string]bool   `json:"completed"`
+	ManifestDirs     map[string]string `json:"manifest_dirs"`
+	LabelsEnqueued   bool              `json:"labels_enqueued"`
+	AlignEnqueued    bool              `json:"align_enqueued"`
+	EnrichEnqueued   bool              `json:"enrich_enqueued"`
+	FeaturesEnqueued bool              `json:"features_enqueued"`
 }
 
 func stateKVKey(experimentKey string) string {

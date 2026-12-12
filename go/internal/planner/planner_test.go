@@ -109,13 +109,22 @@ func TestConcurrentPlannersFanInExactlyOnce(t *testing.T) {
 	expKey := "run-1/SCN-01/default/r0"
 	exp, _ := storage.ParseExperimentID(expKey)
 
-	// Write dummy L1 manifests for all 4 normalize subtypes.
+	// Write dummy L1 manifests for all 4 normalize subtypes (include a ground_truth path under chaos to verify filtering).
 	for _, sub := range []string{task.SubtypeChaos, task.SubtypeMetrics, task.SubtypeLogs, task.SubtypeSpans} {
 		dir := storage.NormalizedDir(sub, exp)
 		outPath := dir + "/part-1.parquet"
+		if sub == task.SubtypeChaos {
+			outPath = storage.NormalizedDir("ground_truth", exp) + "/part-1.parquet"
+		}
 		sha, err := store.WriteAtomic(ctx, outPath, []byte("dummy"))
 		if err != nil {
 			t.Fatal(err)
+		}
+		outputs := []storage.ArtifactRef{{Path: outPath, SHA256: sha, SizeBytes: 5}}
+		if sub == task.SubtypeChaos {
+			topoPath := storage.NormalizedDir("topology_entities", exp) + "/part-1.parquet"
+			tsha, _ := store.WriteAtomic(ctx, topoPath, []byte("topo"))
+			outputs = append(outputs, storage.ArtifactRef{Path: topoPath, SHA256: tsha, SizeBytes: 4})
 		}
 		if err := storage.WriteManifest(ctx, store, dir, &storage.Manifest{
 			TaskID:        "norm-" + sub,
@@ -123,7 +132,7 @@ func TestConcurrentPlannersFanInExactlyOnce(t *testing.T) {
 			Subtype:       sub,
 			RunID:         exp.RunID,
 			ExperimentKey: expKey,
-			Outputs:       []storage.ArtifactRef{{Path: outPath, SHA256: sha, SizeBytes: 5}},
+			Outputs:       outputs,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -140,13 +149,27 @@ func TestConcurrentPlannersFanInExactlyOnce(t *testing.T) {
 		}
 	}
 
-	// Count align tasks received on DP_TASKS consumer "align".
+	// Count align tasks received on DP_TASKS consumer "align", and verify zero GT inputs leak into align.
 	var alignCount atomic.Int32
 	wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer wCancel()
 	w := bus.NewWorker(js, pub, bus.WorkerConfig{ConsumerName: "align", PollWait: 100 * time.Millisecond}, func(c context.Context, e task.Envelope) (bus.TaskOutcome, error) {
+		for _, in := range e.Inputs {
+			if isGroundTruthTablePath(in.Path) {
+				t.Errorf("ground truth path %s leaked into align task inputs", in.Path)
+			}
+		}
 		alignCount.Add(1)
-		return bus.TaskOutcome{}, nil
+		alignDir := "aligned/step=15s/" + exp.PartitionPath()
+		ash, _ := store.WriteAtomic(c, alignDir+"/metrics.parquet", []byte("aligned"))
+		_ = storage.WriteManifest(c, store, alignDir, &storage.Manifest{
+			TaskID:        e.TaskID,
+			Stage:         task.StageAlign,
+			RunID:         e.RunID,
+			ExperimentKey: e.ExperimentKey,
+			Outputs:       []storage.ArtifactRef{{Path: alignDir + "/metrics.parquet", SHA256: ash, SizeBytes: 7}},
+		})
+		return bus.TaskOutcome{ManifestDir: alignDir}, nil
 	})
 	_ = w.Run(wCtx)
 
@@ -154,7 +177,36 @@ func TestConcurrentPlannersFanInExactlyOnce(t *testing.T) {
 		t.Fatalf("expected exactly 1 align task from concurrent planners, got %d", alignCount.Load())
 	}
 
-	// Verify KV state recorded both labels and align enqueued.
+	// Verify align completion triggers enrich -> features cleanly with zero GT paths.
+	var enrichCount, featuresCount atomic.Int32
+	eCtx, eCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer eCancel()
+	ew := bus.NewWorker(js, pub, bus.WorkerConfig{ConsumerName: "enrich", PollWait: 80 * time.Millisecond}, func(c context.Context, e task.Envelope) (bus.TaskOutcome, error) {
+		for _, in := range e.Inputs {
+			if isGroundTruthTablePath(in.Path) {
+				t.Errorf("ground truth path %s leaked into enrich inputs", in.Path)
+			}
+		}
+		enrichCount.Add(1)
+		return bus.TaskOutcome{ManifestDir: "aligned/step=15s/" + exp.PartitionPath()}, nil
+	})
+	fw := bus.NewWorker(js, pub, bus.WorkerConfig{ConsumerName: "features", PollWait: 80 * time.Millisecond}, func(c context.Context, e task.Envelope) (bus.TaskOutcome, error) {
+		for _, in := range e.Inputs {
+			if isGroundTruthTablePath(in.Path) {
+				t.Errorf("ground truth path %s leaked into features inputs", in.Path)
+			}
+		}
+		featuresCount.Add(1)
+		return bus.TaskOutcome{}, nil
+	})
+	go func() { _ = ew.Run(eCtx) }()
+	_ = fw.Run(eCtx)
+
+	if enrichCount.Load() != 1 || featuresCount.Load() != 1 {
+		t.Fatalf("expected enrich=1 and features=1, got enrich=%d features=%d", enrichCount.Load(), featuresCount.Load())
+	}
+
+	// Verify KV state recorded labels, align, enrich, and features enqueued.
 	kv, err := js.KeyValue(ctx, bus.BucketTaskState)
 	if err != nil {
 		t.Fatal(err)
@@ -167,8 +219,8 @@ func TestConcurrentPlannersFanInExactlyOnce(t *testing.T) {
 	if err := json.Unmarshal(entry.Value(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if !st.AlignEnqueued || !st.LabelsEnqueued {
-		t.Fatalf("expected both AlignEnqueued and LabelsEnqueued true, got %+v", st)
+	if !st.AlignEnqueued || !st.LabelsEnqueued || !st.EnrichEnqueued || !st.FeaturesEnqueued {
+		t.Fatalf("expected all stage flags true, got %+v", st)
 	}
 }
 

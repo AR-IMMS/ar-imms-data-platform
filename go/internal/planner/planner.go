@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -224,6 +225,10 @@ func (p *Planner) handleEventMessage(ctx context.Context, msg jetstream.Msg) err
 		st, err := updateExperimentState(ctx, p.kv, evt.ExperimentKey, func(st *ExperimentState) bool {
 			key := task.StageNormalize + "." + evt.Subtype
 			changed := false
+			if st.RunID == "" && evt.RunID != "" {
+				st.RunID = evt.RunID
+				changed = true
+			}
 			if !st.Completed[key] {
 				st.Completed[key] = true
 				changed = true
@@ -261,9 +266,76 @@ func (p *Planner) handleEventMessage(ctx context.Context, msg jetstream.Msg) err
 				return err
 			}
 		}
+
+	case task.StageAlign:
+		var enqueueEnrich bool
+		st, err := updateExperimentState(ctx, p.kv, evt.ExperimentKey, func(st *ExperimentState) bool {
+			changed := false
+			if !st.Completed[task.StageAlign] {
+				st.Completed[task.StageAlign] = true
+				changed = true
+			}
+			if evt.ManifestDir != "" && st.ManifestDirs[task.StageAlign] != evt.ManifestDir {
+				st.ManifestDirs[task.StageAlign] = evt.ManifestDir
+				changed = true
+			}
+			if !st.EnrichEnqueued {
+				st.EnrichEnqueued = true
+				enqueueEnrich = true
+				changed = true
+			}
+			return changed
+		})
+		if err != nil {
+			return err
+		}
+		if enqueueEnrich {
+			if err := p.enqueueDownstream(ctx, task.StageEnrich, st, []string{
+				task.StageAlign, "normalize.logs", "normalize.chaos",
+			}); err != nil {
+				return err
+			}
+		}
+
+	case task.StageEnrich:
+		var enqueueFeatures bool
+		st, err := updateExperimentState(ctx, p.kv, evt.ExperimentKey, func(st *ExperimentState) bool {
+			changed := false
+			if !st.Completed[task.StageEnrich] {
+				st.Completed[task.StageEnrich] = true
+				changed = true
+			}
+			if evt.ManifestDir != "" && st.ManifestDirs[task.StageEnrich] != evt.ManifestDir {
+				st.ManifestDirs[task.StageEnrich] = evt.ManifestDir
+				changed = true
+			}
+			if !st.FeaturesEnqueued {
+				st.FeaturesEnqueued = true
+				enqueueFeatures = true
+				changed = true
+			}
+			return changed
+		})
+		if err != nil {
+			return err
+		}
+		if enqueueFeatures {
+			if err := p.enqueueDownstream(ctx, task.StageFeatures, st, []string{
+				task.StageAlign, task.StageEnrich,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
+}
+
+func isGroundTruthTablePath(p string) bool {
+	return strings.Contains(p, "table=ground_truth/") ||
+		strings.Contains(p, "table=fault_windows/") ||
+		strings.Contains(p, "table=gt_entities/") ||
+		strings.Contains(p, "table=events/")
 }
 
 func (p *Planner) enqueueDownstream(ctx context.Context, stage string, st *ExperimentState, depKeys []string) error {
@@ -274,11 +346,21 @@ func (p *Planner) enqueueDownstream(ctx context.Context, stage string, st *Exper
 			continue
 		}
 		if m, err := storage.ReadManifest(ctx, p.store, dir); err == nil {
-			inputs = append(inputs, m.Outputs...)
+			for _, ref := range m.Outputs {
+				// Anti-leakage boundary: align, enrich, and features never receive GT/event tables.
+				if stage != task.StageLabels && isGroundTruthTablePath(ref.Path) {
+					continue
+				}
+				inputs = append(inputs, ref)
+			}
 		}
 	}
 	defHashes := DefinitionHashesForStage(p.bundle, stage, "")
 	params := map[string]any{"exp_key": st.ExperimentKey}
+	if !st.WindowStart.IsZero() && !st.WindowEnd.IsZero() {
+		params["window_start"] = st.WindowStart.UTC().Format(time.RFC3339Nano)
+		params["window_end"] = st.WindowEnd.UTC().Format(time.RFC3339Nano)
+	}
 	tid, err := task.ComputeTaskID(stage, "", inputs, defHashes, p.codeVersion, params)
 	if err != nil {
 		return err

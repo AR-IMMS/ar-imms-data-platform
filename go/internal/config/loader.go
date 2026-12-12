@@ -109,7 +109,7 @@ func loadFileIntoBundle(path string, reg *SchemaRegistry, b *Bundle) error {
 		if err != nil {
 			return fmt.Errorf("doc[%d] json marshal: %w", docIdx, err)
 		}
-		if err := addTypedDoc(kind, jsonBytes, b); err != nil {
+		if err := addTypedDoc(kind, rawDoc, jsonBytes, b); err != nil {
 			return fmt.Errorf("doc[%d]: %w", docIdx, err)
 		}
 		docIdx++
@@ -117,14 +117,14 @@ func loadFileIntoBundle(path string, reg *SchemaRegistry, b *Bundle) error {
 	return nil
 }
 
-func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
+func addTypedDoc(kind string, rawDoc map[string]any, jsonBytes []byte, b *Bundle) error {
 	switch kind {
 	case "SourceDefinition":
 		var d SourceDefinition
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Sources[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -136,7 +136,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Metrics[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -148,7 +148,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.LogStreams[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -160,7 +160,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Traces[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -172,7 +172,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Topology[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -184,7 +184,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Denylists[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -196,7 +196,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Features[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -208,7 +208,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.Labels[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
@@ -220,7 +220,7 @@ func addTypedDoc(kind string, jsonBytes []byte, b *Bundle) error {
 		if err := json.Unmarshal(jsonBytes, &d); err != nil {
 			return err
 		}
-		return registerDoc(b, kind, d.Metadata.ID, d, func() error {
+		return registerDoc(b, kind, d.Metadata.ID, rawDoc, func() error {
 			if _, dup := b.EvalSuites[d.Metadata.ID]; dup {
 				return fmt.Errorf("duplicate %s id %q", kind, d.Metadata.ID)
 			}
