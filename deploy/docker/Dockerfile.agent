@@ -1,0 +1,19 @@
+FROM python:3.11-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.16 /uv /usr/local/bin/uv
+
+WORKDIR /app
+COPY python/pyproject.toml python/uv.lock ./python/
+COPY python/src ./python/src
+RUN cd python && uv sync --frozen --no-dev --extra agent
+
+COPY definitions ./definitions
+COPY schemas ./schemas
+
+RUN useradd --create-home --uid 10001 sreagent && chown -R sreagent:sreagent /app
+USER sreagent
+
+ENV PATH="/app/python/.venv/bin:${PATH}"
+ENV ARIMMS_DEFINITIONS_DIR="/app/definitions"
+ENV ARIMMS_SCHEMAS_DIR="/app/schemas"
+EXPOSE 8090
+ENTRYPOINT ["arimms-sre-agent"]

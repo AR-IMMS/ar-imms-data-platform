@@ -30,7 +30,7 @@ SYNTH_RUN_ID ?= run-synth-01
 DATASET_ID ?= ds-synth-01
 EVAL_ID ?= eval-synth-01
 
-.PHONY: help build validate test-go test-go-race test-go-short py-sync test-py lint-arch run-local run-local-p2 replay-normalize e2e-local e2e up up-obs down check clean
+.PHONY: help build validate test-go test-go-race test-go-short py-sync test-py test-agent agent-image agent-dev lint-arch run-local run-local-p2 replay-normalize e2e-local e2e up up-obs down check clean
 
 help:
 	@echo "AR-IMMS Data Platform - Available targets:"
@@ -41,6 +41,9 @@ help:
 	@echo "  make test-go-short     Run fast Go unit tests (-short)"
 	@echo "  make py-sync           Install/sync Python uv environment"
 	@echo "  make test-py           Run all Python tests (pytest)"
+	@echo "  make test-agent        Run Read-Only AI SRE Agent tests (pytest tests/agent)"
+	@echo "  make agent-image       Build Docker image ar-imms-local/sre-agent:phase3"
+	@echo "  make agent-dev         Start local FastAPI sre-agent server on :8090"
 	@echo "  make lint-arch         Enforce Python anti-leakage import boundaries (import-linter)"
 	@echo "  make run-local         Run Go L0+L1 ingestion pipeline on $(FIXTURE_DIR)"
 	@echo "  make run-local-p2      Run Python synth + L2/L3a/L3b + quality gates on $(SYNTH_RUN_ID)"
@@ -74,6 +77,15 @@ py-sync:
 
 test-py:
 	cd python && uv run pytest -v
+
+test-agent:
+	cd python && uv run pytest tests/agent -v
+
+agent-image:
+	docker build -f deploy/docker/Dockerfile.agent -t ar-imms-local/sre-agent:phase3 .
+
+agent-dev:
+	cd python && uv run arimms-sre-agent
 
 lint-arch:
 	cd python && uv run lint-imports
