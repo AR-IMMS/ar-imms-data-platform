@@ -10,11 +10,13 @@ from pathlib import Path
 
 from arimms_dp.align.runner import align_experiment
 from arimms_dp.config import load_bundle
+from arimms_dp.datasets.builder import build_dataset
 from arimms_dp.enrich.runner import enrich_experiment
+from arimms_dp.evaluation.runner import run_evaluation
 from arimms_dp.features.engine import build_features
 from arimms_dp.io.aligned_reader import AlignedReader
 from arimms_dp.io.gt_reader import GroundTruthReader
-from arimms_dp.io.layout import parse_experiment_id, quality_report_path
+from arimms_dp.io.layout import dataset_dir, parse_experiment_id, quality_report_path
 from arimms_dp.io.store import LocalFSStore
 from arimms_dp.labels.builder import build_labels
 from arimms_dp.quality.gates import discover_run_experiments, run_quality_gates
@@ -55,9 +57,25 @@ def main(argv: list[str] | None = None) -> int:
     _add_common_flags(p_rl)
     p_rl.add_argument("--run-id", required=True)
 
+    p_ds = sub.add_parser("dataset", help="Build L4 immutable dataset with grouped splits")
+    _add_common_flags(p_ds)
+    p_ds.add_argument("--dataset-id", required=True)
+    p_ds.add_argument("--run-ids", required=True, help="Comma-separated run IDs")
+    p_ds.add_argument("--split-strategy", default="grouped_experiment", choices=["grouped_experiment", "holdout_scenario"])
+    p_ds.add_argument("--seed", type=int, default=42)
+    p_ds.add_argument("--train-ratio", type=float, default=0.5)
+
+    p_ev = sub.add_parser("evaluate", help="Run AD + RCA benchmark suite and write report.json/report.md")
+    _add_common_flags(p_ev)
+    p_ev.add_argument("--dataset-id", required=True)
+    p_ev.add_argument("--eval-id", required=True)
+    p_ev.add_argument("--eval-suite", default="default")
+    p_ev.add_argument("--seed", type=int, default=42)
+    p_ev.add_argument("--git-sha", default="")
+
     p_w = sub.add_parser("worker", help="Run NATS JetStream pull worker")
     _add_common_flags(p_w)
-    p_w.add_argument("--stage", required=True, choices=["align", "enrich", "features", "labels"])
+    p_w.add_argument("--stage", required=True, choices=["align", "enrich", "features", "labels", "dataset", "evaluate"])
     p_w.add_argument("--nats-url", default=os.environ.get("NATS_URL", "nats://127.0.0.1:4222"))
 
     args = parser.parse_args(argv)
@@ -117,6 +135,38 @@ def main(argv: list[str] | None = None) -> int:
         print(f"python run-local completed: run_id={args.run_id} experiments={len(exps)} quality_passed={rep['passed']}")
         return 0 if rep["passed"] else 1
 
+    if args.cmd == "dataset":
+        rids = [r.strip() for r in args.run_ids.split(",") if r.strip()]
+        m = build_dataset(
+            store,
+            bundle,
+            dataset_id=args.dataset_id,
+            run_ids=rids,
+            step=args.step,
+            feature_set_id=args.feature_set,
+            label_set_id=args.label_set,
+            split_strategy=args.split_strategy,
+            seed=args.seed,
+            train_ratio=args.train_ratio,
+            code_version=args.code_version,
+        )
+        print(f"dataset built: id={args.dataset_id} splits={m['split_counts']} content_hash={m['content_hash'][:12]}")
+        return 0
+
+    if args.cmd == "evaluate":
+        jpath, mpath, rep = run_evaluation(
+            store,
+            bundle,
+            dataset_id=args.dataset_id,
+            eval_id=args.eval_id,
+            eval_suite_id=args.eval_suite,
+            seed=args.seed,
+            git_sha=args.git_sha,
+            code_version=args.code_version,
+        )
+        print(f"evaluation complete: json={jpath} md={mpath} content_hash={rep['content_hash'][:12]}")
+        return 0
+
     if args.cmd == "worker":
         return asyncio.run(_run_worker(args, bundle, store))
 
@@ -134,6 +184,17 @@ async def _run_worker(args: argparse.Namespace, bundle: object, store: LocalFSSt
     gr = GroundTruthReader(store)
 
     def handle(env: Envelope) -> TaskOutcome:
+        if args.stage == "dataset":
+            ds_id = str(env.params.get("dataset_id") or f"ds-{env.run_id}")
+            rids = list(env.params.get("run_ids") or [env.run_id])
+            build_dataset(store, bundle, dataset_id=ds_id, run_ids=rids, step=args.step, feature_set_id=args.feature_set, label_set_id=args.label_set, code_version=args.code_version)
+            return TaskOutcome(manifest_dir=dataset_dir(ds_id))
+        if args.stage == "evaluate":
+            ds_id = str(env.params.get("dataset_id") or f"ds-{env.run_id}")
+            ev_id = str(env.params.get("eval_id") or f"eval-{env.run_id}")
+            jpath, _, _ = run_evaluation(store, bundle, dataset_id=ds_id, eval_id=ev_id, code_version=args.code_version)
+            return TaskOutcome(manifest_dir=str(Path(jpath).parent))
+
         exp = parse_experiment_id(env.experiment_key)
         if args.stage == "align":
             d = align_experiment(store, bundle, exp, step=args.step, code_version=args.code_version, task_id=env.task_id)
