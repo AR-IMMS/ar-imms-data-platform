@@ -3,16 +3,28 @@ package bus
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
-	StreamRuns   = "DP_RUNS"
-	StreamTasks  = "DP_TASKS"
-	StreamEvents = "DP_EVENTS"
-	StreamDLQ    = "DP_DLQ"
+	StreamRuns      = "DP_RUNS"
+	StreamTasks     = "DP_TASKS"
+	StreamEvents    = "DP_EVENTS"
+	StreamDLQ       = "DP_DLQ"
+	StreamTelemetry = "TELEMETRY"
+
+	SubjectTelemetryMetrics = "telemetry.metrics"
+	SubjectTelemetryLogs    = "telemetry.logs"
+	SubjectTelemetryTraces  = "telemetry.traces"
+
+	ConsumerParquetSink = "parquet_sink"
+
+	DefaultTelemetryMaxAge = 24 * time.Hour
+	EnvTelemetryMaxAge     = "DP_TELEMETRY_MAX_AGE"
 
 	BucketTaskState = "dp_task_state"
 	BucketRegistry  = "dp_registry"
@@ -40,24 +52,42 @@ func TaskConsumerSpecs() []ConsumerSpec {
 
 // ProvisionOptions tunes JetStream stream and consumer parameters.
 type ProvisionOptions struct {
-	AckWait       time.Duration
-	MaxDeliver    int
-	BackOff       []time.Duration
-	MaxAckPending int
-	Duplicates    time.Duration
-	Replicas      int
+	AckWait         time.Duration
+	MaxDeliver      int
+	BackOff         []time.Duration
+	MaxAckPending   int
+	Duplicates      time.Duration
+	Replicas        int
+	TelemetryMaxAge time.Duration
 }
 
 // DefaultProvisionOptions returns production-grade JetStream settings.
 func DefaultProvisionOptions() ProvisionOptions {
 	return ProvisionOptions{
-		AckWait:       2 * time.Minute,
-		MaxDeliver:    6,
-		BackOff:       []time.Duration{10 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute},
-		MaxAckPending: 16,
-		Duplicates:    10 * time.Minute,
-		Replicas:      1,
+		AckWait:         2 * time.Minute,
+		MaxDeliver:      6,
+		BackOff:         []time.Duration{10 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute},
+		MaxAckPending:   16,
+		Duplicates:      10 * time.Minute,
+		Replicas:        1,
+		TelemetryMaxAge: DefaultTelemetryMaxAge,
 	}
+}
+
+// TelemetryMaxAgeFromEnv reads DP_TELEMETRY_MAX_AGE and defaults to DefaultTelemetryMaxAge (24h).
+func TelemetryMaxAgeFromEnv() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(EnvTelemetryMaxAge))
+	if raw == "" {
+		return DefaultTelemetryMaxAge, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s=%q: %w", EnvTelemetryMaxAge, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s=%q must be positive", EnvTelemetryMaxAge, raw)
+	}
+	return d, nil
 }
 
 // Provision creates or updates all AR-IMMS Data Platform streams, KV buckets, and disjoint consumers.
@@ -76,6 +106,9 @@ func Provision(ctx context.Context, js jetstream.JetStream, opts ProvisionOption
 	}
 	if opts.Replicas <= 0 {
 		opts.Replicas = 1
+	}
+	if opts.TelemetryMaxAge <= 0 {
+		opts.TelemetryMaxAge = DefaultTelemetryMaxAge
 	}
 
 	specs := TaskConsumerSpecs()
@@ -121,6 +154,14 @@ func Provision(ctx context.Context, js jetstream.JetStream, opts ProvisionOption
 			Retention: jetstream.LimitsPolicy,
 			Storage:   jetstream.FileStorage,
 			MaxAge:    90 * 24 * time.Hour,
+			Replicas:  opts.Replicas,
+		},
+		{
+			Name:      StreamTelemetry,
+			Subjects:  []string{"telemetry.>"},
+			Retention: jetstream.LimitsPolicy,
+			Storage:   jetstream.FileStorage,
+			MaxAge:    opts.TelemetryMaxAge,
 			Replicas:  opts.Replicas,
 		},
 	}
@@ -173,6 +214,19 @@ func Provision(ctx context.Context, js jetstream.JetStream, opts ProvisionOption
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}); err != nil {
 		return fmt.Errorf("provision planner-evts: %w", err)
+	}
+
+	if _, err := js.CreateOrUpdateConsumer(ctx, StreamTelemetry, jetstream.ConsumerConfig{
+		Name:           ConsumerParquetSink,
+		Durable:        ConsumerParquetSink,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        opts.AckWait,
+		MaxDeliver:     opts.MaxDeliver,
+		MaxAckPending:  opts.MaxAckPending,
+		FilterSubjects: []string{SubjectTelemetryMetrics, SubjectTelemetryLogs},
+		DeliverPolicy:  jetstream.DeliverAllPolicy,
+	}); err != nil {
+		return fmt.Errorf("provision %s: %w", ConsumerParquetSink, err)
 	}
 
 	for _, bucket := range []string{BucketTaskState, BucketRegistry} {

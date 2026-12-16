@@ -374,3 +374,78 @@ func TestNATSServerRestartPreservesPendingTasks(t *testing.T) {
 		t.Fatalf("expected persist-task-01 after NATS restart, got %q", gotID)
 	}
 }
+
+func TestTelemetryStreamProvisionAndMaxAge(t *testing.T) {
+	ctx := context.Background()
+	ns, nc, js := startEmbeddedNATS(t, t.TempDir())
+	defer func() {
+		nc.Close()
+		ns.Shutdown()
+	}()
+
+	opts := DefaultProvisionOptions()
+	if err := Provision(ctx, js, opts); err != nil {
+		t.Fatalf("Provision default failed: %v", err)
+	}
+	stream, err := js.Stream(ctx, StreamTelemetry)
+	if err != nil {
+		t.Fatalf("get telemetry stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream info: %v", err)
+	}
+	if info.Config.Retention != jetstream.LimitsPolicy {
+		t.Fatalf("expected LimitsPolicy, got %v", info.Config.Retention)
+	}
+	if len(info.Config.Subjects) != 1 || info.Config.Subjects[0] != "telemetry.>" {
+		t.Fatalf("unexpected subjects: %v", info.Config.Subjects)
+	}
+	if info.Config.MaxAge != 24*time.Hour {
+		t.Fatalf("expected default MaxAge 24h, got %v", info.Config.MaxAge)
+	}
+	cons, err := js.Consumer(ctx, StreamTelemetry, ConsumerParquetSink)
+	if err != nil {
+		t.Fatalf("expected %s consumer: %v", ConsumerParquetSink, err)
+	}
+	cInfo, err := cons.Info(ctx)
+	if err != nil {
+		t.Fatalf("consumer info: %v", err)
+	}
+	if len(cInfo.Config.FilterSubjects) != 2 {
+		t.Fatalf("expected 2 filter subjects, got %v", cInfo.Config.FilterSubjects)
+	}
+
+	opts.TelemetryMaxAge = 12 * time.Hour
+	if err := Provision(ctx, js, opts); err != nil {
+		t.Fatalf("Provision custom max age failed: %v", err)
+	}
+	info, err = stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream info after update: %v", err)
+	}
+	if info.Config.MaxAge != 12*time.Hour {
+		t.Fatalf("expected updated MaxAge 12h, got %v", info.Config.MaxAge)
+	}
+}
+
+func TestTelemetryMaxAgeFromEnv(t *testing.T) {
+	t.Setenv(EnvTelemetryMaxAge, "")
+	d, err := TelemetryMaxAgeFromEnv()
+	if err != nil || d != 24*time.Hour {
+		t.Fatalf("expected 24h default, got %v, %v", d, err)
+	}
+
+	t.Setenv(EnvTelemetryMaxAge, "6h")
+	d, err = TelemetryMaxAgeFromEnv()
+	if err != nil || d != 6*time.Hour {
+		t.Fatalf("expected 6h, got %v, %v", d, err)
+	}
+
+	for _, bad := range []string{"0s", "-1h", "not-a-duration"} {
+		t.Setenv(EnvTelemetryMaxAge, bad)
+		if _, err := TelemetryMaxAgeFromEnv(); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
