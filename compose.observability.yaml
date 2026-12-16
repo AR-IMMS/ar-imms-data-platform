@@ -1,16 +1,65 @@
-# Overlay attaching dp-worker-extract to ar-imms-infra's observability network
-# so Prometheus (:9090), Loki (:3100), and Tempo (:3200) are reachable without modifying ar-imms-infra.
+# Overlay attaching ar-imms-data-platform to ar-imms-infra's existing NATS JetStream
+# (ar-imms_application: nats:4222) and observability network (Prometheus/Loki/Tempo/otel-gateway).
 
 services:
+  nats:
+    profiles: ["standalone"]
+
+  dp-provision:
+    depends_on: !reset []
+    networks:
+      - dp-net
+      - ar-imms_application
+
+  dp-planner:
+    networks:
+      - dp-net
+      - ar-imms_application
+
   dp-worker-extract:
     networks:
       - dp-net
+      - ar-imms_application
       - ar-imms_observability
+
+  dp-worker-normalize:
+    networks:
+      - dp-net
+      - ar-imms_application
+
+  dp-worker-align:
+    networks:
+      - dp-net
+      - ar-imms_application
+
+  dp-worker-enrich:
+    networks:
+      - dp-net
+      - ar-imms_application
+
+  dp-worker-features:
+    networks:
+      - dp-net
+      - ar-imms_application
+
+  dp-worker-labels:
+    networks:
+      - dp-net
+      - ar-imms_application
+
   dp-otlp-nats:
     networks:
       - dp-net
+      - ar-imms_application
       - ar-imms_observability
+
+  dp-telemetry-sink:
+    networks:
+      - dp-net
+      - ar-imms_application
 
 networks:
   ar-imms_observability:
+    external: true
+  ar-imms_application:
     external: true
