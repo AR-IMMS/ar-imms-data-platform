@@ -15,6 +15,7 @@ type MetricRow struct {
 	ExperimentKey    string  `parquet:"experiment_key"`
 	EntityID         string  `parquet:"entity_id"`
 	EntityKind       string  `parquet:"entity_kind"`
+	NodeID           string  `parquet:"node_id"`
 	Host             string  `parquet:"host"`
 	Service          string  `parquet:"service"`
 	Container        string  `parquet:"container"`
@@ -31,6 +32,7 @@ type LogRow struct {
 	RunID          string `parquet:"run_id"`
 	ExperimentKey  string `parquet:"experiment_key"`
 	EntityID       string `parquet:"entity_id"`
+	NodeID         string `parquet:"node_id"`
 	Service        string `parquet:"service"`
 	Host           string `parquet:"host"`
 	Severity       string `parquet:"severity"`

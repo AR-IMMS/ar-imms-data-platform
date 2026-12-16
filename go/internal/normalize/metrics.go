@@ -129,6 +129,7 @@ func NormalizeMetrics(
 					ExperimentKey:    exp.String(),
 					EntityID:         entityID,
 					EntityKind:       kind,
+					NodeID:           labels["node_id"],
 					Host:             host,
 					Service:          service,
 					Container:        container,

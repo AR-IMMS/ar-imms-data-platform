@@ -109,6 +109,7 @@ func NormalizeLogs(
 					RunID:          exp.RunID,
 					ExperimentKey:  exp.String(),
 					EntityID:       entityID,
+					NodeID:         stream.Stream["node_id"],
 					Service:        service,
 					Host:           host,
 					Severity:       severity,
