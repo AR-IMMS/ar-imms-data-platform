@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +18,7 @@ import (
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/runner"
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/storage"
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/task"
+	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/telemetry"
 	"github.com/AR-IMMS/ar-imms-data-platform/go/internal/watch"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -50,6 +53,10 @@ func main() {
 		err = runBackfill(ctx, os.Args[2:])
 	case "dlq":
 		err = runDLQ(ctx, os.Args[2:])
+	case "telemetry-ingest":
+		err = runTelemetryIngest(ctx, os.Args[2:])
+	case "telemetry-sink":
+		err = runTelemetrySink(ctx, os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -75,6 +82,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  replay       Re-run pipeline from stored layer (--from-stage normalize|align|features|labels)")
 	fmt.Fprintln(os.Stderr, "  backfill     Scan chaos runs/ once and enqueue ready experiments")
 	fmt.Fprintln(os.Stderr, "  dlq          Inspect or retry dead-letter queue entries (dlq list | dlq retry)")
+	fmt.Fprintln(os.Stderr, "  telemetry-ingest  Receive OTLP/HTTP JSON and publish to NATS TELEMETRY stream")
+	fmt.Fprintln(os.Stderr, "  telemetry-sink    Consume NATS TELEMETRY stream and write Zstd Parquet files")
 }
 
 func envOr(k, def string) string {
@@ -139,8 +148,16 @@ func runValidate(args []string) error {
 func runProvision(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("provision", flag.ContinueOnError)
 	natsURL := fs.String("nats-url", envOr("NATS_URL", nats.DefaultURL), "NATS server URL")
+	telemetryMaxAgeFlag := fs.String("telemetry-max-age", envOr(bus.EnvTelemetryMaxAge, bus.DefaultTelemetryMaxAge.String()), "MaxAge retention for NATS TELEMETRY stream")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	telemetryMaxAge, err := time.ParseDuration(*telemetryMaxAgeFlag)
+	if err != nil {
+		return fmt.Errorf("invalid --telemetry-max-age %q: %w", *telemetryMaxAgeFlag, err)
+	}
+	if telemetryMaxAge <= 0 {
+		return fmt.Errorf("--telemetry-max-age %q must be positive", *telemetryMaxAgeFlag)
 	}
 	nc, js, err := connectJS(*natsURL)
 	if err != nil {
@@ -148,10 +165,12 @@ func runProvision(ctx context.Context, args []string) error {
 	}
 	defer nc.Close()
 
-	if err := bus.Provision(ctx, js, bus.DefaultProvisionOptions()); err != nil {
+	opts := bus.DefaultProvisionOptions()
+	opts.TelemetryMaxAge = telemetryMaxAge
+	if err := bus.Provision(ctx, js, opts); err != nil {
 		return err
 	}
-	fmt.Printf("provisioned JetStream streams, KV buckets, and %d disjoint consumers\n", len(bus.TaskConsumerSpecs()))
+	fmt.Printf("provisioned JetStream streams (telemetry_max_age=%s), KV buckets, and %d disjoint consumers\n", opts.TelemetryMaxAge, len(bus.TaskConsumerSpecs()))
 	return nil
 }
 
@@ -395,4 +414,84 @@ func runDLQ(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("unknown dlq action %q (expected list|retry)", sub)
 	}
+}
+
+func runTelemetryIngest(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("telemetry-ingest", flag.ContinueOnError)
+	listen := fs.String("listen", envOr("DP_TELEMETRY_LISTEN", ":4318"), "OTLP/HTTP JSON listen address")
+	natsURL := fs.String("nats-url", envOr("NATS_URL", nats.DefaultURL), "NATS server URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	nc, js, err := connectJS(*natsURL)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+
+	pub, err := telemetry.NewJetStreamPublisher(js)
+	if err != nil {
+		return err
+	}
+	ing, err := telemetry.NewIngestor(pub)
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           ing,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("telemetry-ingest listening on %s...\n", *listen)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		return <-errCh
+	case err := <-errCh:
+		return err
+	}
+}
+
+func runTelemetrySink(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("telemetry-sink", flag.ContinueOnError)
+	natsURL := fs.String("nats-url", envOr("NATS_URL", nats.DefaultURL), "NATS server URL")
+	dataRoot := fs.String("data-root", envOr("DP_DATA_ROOT", "./data"), "data storage root")
+	consumer := fs.String("consumer", bus.ConsumerParquetSink, "durable JetStream consumer name")
+	batchSize := fs.Int("batch-size", 2000, "max rows per Parquet flush")
+	flushInterval := fs.Duration("flush-interval", 5*time.Second, "max time before flushing buffered rows")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	store, err := storage.NewLocalFS(*dataRoot)
+	if err != nil {
+		return err
+	}
+	nc, js, err := connectJS(*natsURL)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+
+	sink, err := telemetry.NewParquetSink(js, store, telemetry.SinkConfig{
+		ConsumerName:  *consumer,
+		BatchSize:     *batchSize,
+		FlushInterval: *flushInterval,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("telemetry-sink consuming stream=%s consumer=%s...\n", bus.StreamTelemetry, *consumer)
+	return sink.Run(ctx)
 }

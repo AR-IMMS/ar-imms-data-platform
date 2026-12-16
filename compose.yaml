@@ -22,6 +22,8 @@ services:
       context: .
       dockerfile: deploy/docker/Dockerfile.go
     command: ["provision", "--nats-url", "nats://nats:4222"]
+    environment:
+      DP_TELEMETRY_MAX_AGE: ${DP_TELEMETRY_MAX_AGE:-24h}
     depends_on:
       nats:
         condition: service_healthy
@@ -147,6 +149,32 @@ services:
       context: .
       dockerfile: deploy/docker/Dockerfile.python
     command: ["worker", "--stage", "labels", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
+    volumes:
+      - ${DP_DATA_ROOT:-./data}:/data/platform
+    depends_on:
+      dp-provision:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks: [dp-net]
+
+  dp-otlp-nats:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.go
+    command: ["telemetry-ingest", "--listen", ":4318", "--nats-url", "nats://nats:4222"]
+    ports:
+      - "127.0.0.1:${OTLP_NATS_PORT:-4319}:4318"
+    depends_on:
+      dp-provision:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks: [dp-net]
+
+  dp-telemetry-sink:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.go
+    command: ["telemetry-sink", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
     volumes:
       - ${DP_DATA_ROOT:-./data}:/data/platform
     depends_on:

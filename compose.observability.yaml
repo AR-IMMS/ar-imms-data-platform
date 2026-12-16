@@ -6,6 +6,10 @@ services:
     networks:
       - dp-net
       - ar-imms_observability
+  dp-otlp-nats:
+    networks:
+      - dp-net
+      - ar-imms_observability
 
 networks:
   ar-imms_observability:
