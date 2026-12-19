@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AR-IMMS/ar-imms-data-platform/ingestion/normalize"
+	parquetio "github.com/AR-IMMS/ar-imms-data-platform/ingestion/parquet"
 	"github.com/AR-IMMS/ar-imms-data-platform/ingestion/uploader"
 )
 
@@ -73,5 +74,40 @@ func TestPartitionBufferMultiDayAndAutoFlush(t *testing.T) {
 	}
 	if !strings.HasPrefix(filesAll[0], "telemetry/v1/metrics/dt=2026-12-18/part-") {
 		t.Fatalf("expected dt=2026-12-18 partition from event_time_utc, got %v", filesAll)
+	}
+}
+
+func TestPartitionBufferSortsRowsBeforeParquetFlush(t *testing.T) {
+	ctx := context.Background()
+	lfs, err := uploader.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := NewPartitionBuffer(lfs, 100)
+	t1 := time.Date(2026, 12, 19, 10, 0, 15, 0, time.UTC)
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	err = buf.AddMetrics(ctx, []normalize.MetricRecordV1{
+		{SchemaVersion: "1.0", EventTimeUTC: t1, IngestedTimeUTC: t1, NodeID: "node-b", MetricName: "cpu"},
+		{SchemaVersion: "1.0", EventTimeUTC: t1, IngestedTimeUTC: t1, NodeID: "node-a", MetricName: "cpu"},
+		{SchemaVersion: "1.0", EventTimeUTC: t0, IngestedTimeUTC: t1, NodeID: "node-a", MetricName: "cpu"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := lfs.List(ctx, "telemetry/v1/metrics")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected 1 parquet file, got %v err=%v", files, err)
+	}
+	got, err := parquetio.ReadFile[normalize.MetricRecordV1](ctx, lfs, files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].NodeID != "node-a" || !got[0].EventTimeUTC.Equal(t0) || got[1].NodeID != "node-a" || got[2].NodeID != "node-b" {
+		t.Fatalf("rows not sorted by (node_id, event_time_utc): %+v", got)
 	}
 }

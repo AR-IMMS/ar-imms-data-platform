@@ -58,18 +58,21 @@ func (b *PartitionBuffer) AddMetrics(ctx context.Context, recs []normalize.Metri
 	if len(recs) == 0 {
 		return nil
 	}
-	var toFlush []string
+	var toFlush map[string]struct{}
 	b.mu.Lock()
 	for _, r := range recs {
 		dt := r.EventTimeUTC.UTC().Format("2006-01-02")
 		b.metricsByDate[dt] = append(b.metricsByDate[dt], r)
 		if len(b.metricsByDate[dt]) >= b.maxRows {
-			toFlush = append(toFlush, dt)
+			if toFlush == nil {
+				toFlush = make(map[string]struct{})
+			}
+			toFlush[dt] = struct{}{}
 		}
 	}
 	b.mu.Unlock()
 
-	for _, dt := range toFlush {
+	for dt := range toFlush {
 		if err := b.flushMetricsDate(ctx, dt); err != nil {
 			return err
 		}
@@ -82,18 +85,21 @@ func (b *PartitionBuffer) AddLogs(ctx context.Context, recs []normalize.LogRecor
 	if len(recs) == 0 {
 		return nil
 	}
-	var toFlush []string
+	var toFlush map[string]struct{}
 	b.mu.Lock()
 	for _, r := range recs {
 		dt := r.EventTimeUTC.UTC().Format("2006-01-02")
 		b.logsByDate[dt] = append(b.logsByDate[dt], r)
 		if len(b.logsByDate[dt]) >= b.maxRows {
-			toFlush = append(toFlush, dt)
+			if toFlush == nil {
+				toFlush = make(map[string]struct{})
+			}
+			toFlush[dt] = struct{}{}
 		}
 	}
 	b.mu.Unlock()
 
-	for _, dt := range toFlush {
+	for dt := range toFlush {
 		if err := b.flushLogsDate(ctx, dt); err != nil {
 			return err
 		}
@@ -110,6 +116,17 @@ func (b *PartitionBuffer) flushMetricsDate(ctx context.Context, dt string) error
 	}
 	delete(b.metricsByDate, dt)
 	b.mu.Unlock()
+
+	// Sort by (node_id, metric_name, event_time_utc) for optimal Zstd compression and DuckDB row-group pruning.
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].NodeID != rows[j].NodeID {
+			return rows[i].NodeID < rows[j].NodeID
+		}
+		if rows[i].MetricName != rows[j].MetricName {
+			return rows[i].MetricName < rows[j].MetricName
+		}
+		return rows[i].EventTimeUTC.Before(rows[j].EventTimeUTC)
+	})
 
 	rel := PartPath("metrics", dt, b.nowFn(), randomShortID())
 	if _, err := parquetio.WriteFile(ctx, b.up, rel, rows); err != nil {
@@ -131,6 +148,14 @@ func (b *PartitionBuffer) flushLogsDate(ctx context.Context, dt string) error {
 	}
 	delete(b.logsByDate, dt)
 	b.mu.Unlock()
+
+	// Sort by (node_id, event_time_utc) for optimal Zstd compression and DuckDB row-group pruning.
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].NodeID != rows[j].NodeID {
+			return rows[i].NodeID < rows[j].NodeID
+		}
+		return rows[i].EventTimeUTC.Before(rows[j].EventTimeUTC)
+	})
 
 	rel := PartPath("logs", dt, b.nowFn(), randomShortID())
 	if _, err := parquetio.WriteFile(ctx, b.up, rel, rows); err != nil {
