@@ -100,23 +100,101 @@ flowchart LR
 - **Offline MLflow, Immutable `ReleaseManifest`:** `MLflow` stays strictly offline; `ai-runtime` loads an immutable `ReleaseManifest` (`production`/`shadow` alias) for zero-downtime promotion and instant rollback.
 - **3-Layer Auditability:** Business/feedback audit in `core-backend` MongoDB (`audit_records`), runtime traces + `query_ref` in Tempo, and offline lineage in `_MANIFEST.json` / `DP_EVENTS` / `MLflow`.
 
-## Architecture & Layers (L0–L4)
+## Repository Structure (Capability-First Layout)
 
-- **L0 Raw (`raw/`):** Immutable, content-addressed query-result snapshots (`.json.gz` + SHA-256) and verbatim chaos files (`run.json`, `ground-truth.jsonl`, `events.jsonl`). Retains chaos-tooling telemetry for audit.
-- **L1 Normalized (`normalized/`):** Long-format ZSTD Parquet tables (`metrics`, `logs`, `spans`, `ground_truth`, `fault_windows`, `gt_entities`, `events`, `topology_entities`, `topology_edges`) with `LeakageDenylist` applied.
-- **L2 Aligned & Enriched (`aligned/`):** 15s UTC grid (`metrics`, `span_red`, `log_counts`, `availability`) with explicit `obs_state` (`observed | filled | gap | unsupported | not_applicable`), order-invariant Drain3 templates (`sha256[:12]`), and consolidated topology.
-- **L3a Features (`features/`):** Declarative strictly causal trailing-window features built exclusively via `AlignedReader` (enforced by `import-linter`).
-- **L3b Dual Labels (`labels/`):** Primary (`injected_at -> reverted_at`) and secondary (`effect_verified_at -> reverted_at + 60s`) windows, with `effect_not_verified` isolated as `eval_only_unverified`.
-- **L4 Datasets & Evaluation (`datasets/`, `evaluations/`):** Grouped splits by `experiment_key`, pluggable AD (`robust_zscore`, `isolation_forest`) and RCA (`onset_magnitude`, `topology_pagerank`) baselines, and reproducible `report.json` / `report.md` + `quality.json`.
+Code is organized by functional boundary (matching ADR-0002) rather than by language or framework:
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DATA-CONTRACTS.md](docs/DATA-CONTRACTS.md), and [docs/RUNBOOK.md](docs/RUNBOOK.md).
+```text
+ar-imms-data-platform/
+├── Makefile                        # test-m1, build-sink, test-go, test-py, lint-arch, e2e-local, check
+├── compose.yaml                    # Lean dev compose: ai-runtime (:8090) + telemetry-sink (:4318)
+├── pyproject.toml                  # Split extras [runtime] / [eval] / dev + 4-layer import-linter
+├── definitions/                    # Declarative YAML specs (No Feast) + definitions/logs/drain3.ini
+├── schemas/                        # JSON Schemas for YAML definitions & Parquet tables
+├── ingestion/                      # Go 1.26.11 (CGO-free, ~30 MB RAM): 24/7 Telemetry Data Path
+│   ├── cmd/telemetry-sink/         # Binary: OTLP HTTP JSON bridge (:4318), PartitionBuffer, flush loop
+│   ├── consumer/                   # NATS JetStream consumer + idempotent EnsureTopology (OTEL_TELEMETRY, DP_DLQ)
+│   ├── normalize/                  # L1 v1 structs (MetricRecordV1, LogRecordV1), OTLP JSON decoder, Denylist
+│   ├── parquet/                    # CGO-free Zstd Parquet writer/reader (parquet-go)
+│   └── uploader/                   # LocalFS (atomic) + Cloudflare R2 S3-compatible uploader (aws-sdk-go-v2)
+├── src/                            # Python src-layout (6 isolated packages)
+│   ├── contracts/                  # Envelope, InvestigationRequest/Brief, ReleaseManifest (zero internal deps)
+│   ├── storage/                    # LocalFSStore, R2Store, DuckDBReadOnlyClient, AlignedReader, GroundTruthReader
+│   ├── arimms_dp/                  # 6-block engine: router, metrics/, logs/, traces_events/, fusion, rca/
+│   ├── knowledge/                  # Qdrant Hybrid Search indexer, retriever, verified incident flywheel
+│   ├── ai_runtime/                 # FastAPI (:8090, <512 MB RAM): orchestrator, agents, brief_builder
+│   └── eval/                       # Offline CLI (arimms-dp), golden/, datasets/, harness/, mlflow_tracker, promote
+├── deploy/docker/
+│   ├── Dockerfile.agent            # Python 3.11-slim + uv sync --extra runtime --no-dev (:8090)
+│   └── Dockerfile.sink             # Multi-stage golang:1.26.11-alpine -> alpine:3.21 (:4318)
+└── tests/                          # Unit, anti-leakage, M1 Parquet/DuckDB contract & fixtures/
+```
+
+### Packaging & 4-Layer `import-linter` Guardrails
+- **Memory-safe extras (`pyproject.toml`):** Production `ai-runtime` installs only `.[runtime]` (`fastapi`, `langgraph`, `qdrant-client`, `duckdb`, `drain3`, `pydantic`); heavy ML/eval libraries (`mlflow`, `scikit-learn`, `pandas`, `matplotlib`) stay isolated in `.[eval]`.
+- **Enforced import boundaries (`make lint-arch`):**
+  1. `contracts` cannot import any other internal package.
+  2. `storage` cannot import `arimms_dp`, `knowledge`, `ai_runtime`, or `eval`.
+  3. **Anti-leakage:** `arimms_dp`, `ai_runtime`, and `knowledge` can never import `eval` or `storage.gt_reader`.
+  4. **Read-only AI boundary:** `ai_runtime` cannot import `storage.store`, `storage.manifest`, `storage.parquet_io`, or `storage.gt_reader`.
+
+## Telemetry L1 v1 Contract (M1 — Cloud Verified) & Offline L1–L4 Layers
+
+### Live Telemetry Data Path (`telemetry/v1/`)
+- **Flow:** `Agents -> otlp-ingress (attaches node_id) -> otel-gateway (otlp_http encoding: json) -> telemetry-sink (:4318) -> NATS JetStream (OTEL_TELEMETRY / DP_DLQ) -> Parquet Zstd on R2 -> DuckDBReadOnlyClient`.
+- **Partitioned R2 Paths (bucket `ar-imms`):**
+  - `s3://ar-imms/telemetry/v1/metrics/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+  - `s3://ar-imms/telemetry/v1/logs/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+- **Contract Guarantees:**
+  - **Strict Producer (`telemetry-sink`):** Rejects records missing `node_id` or valid `event_time_utc` to `DP_DLQ` (`dp.dlq.telemetry`) per resource (never drops valid sibling nodes in a batch). Preserves explicit `NULL`, separates `event_time_utc` from `ingested_time_utc` (`TIMESTAMP(MICROS, UTC)`), stores dynamic OTel labels in `MAP<STRING, STRING>`, and normalizes log `severity` to `DEBUG|INFO|WARN|ERROR|FATAL`.
+  - **Tolerant Consumer (`DuckDBReadOnlyClient`):** Always reads with `read_parquet(..., union_by_name = true)` and explicit column projection (never `SELECT *`), enabling zero-downtime additive column evolution.
+
+### Offline Evaluation Layers (L1–L4)
+- **L1 Normalized (`normalized/`):** Long-format Zstd Parquet tables with `LeakageDenylist` applied.
+- **L2 Aligned & Enriched (`aligned/`):** 15s UTC grid (`metrics`, `span_red`, `log_counts`, `availability`) + order-invariant Drain3 templates (`sha256[:12]`, config in `definitions/logs/drain3.ini`).
+- **L3a Features (`features/`) & L3b Dual Labels (`labels/`):** Strictly causal trailing-window features built exclusively via `AlignedReader`, isolated from dual fault-window labels.
+- **L4 Datasets & Evaluation (`datasets/`, `evaluations/`):** Grouped splits by `experiment_key`, pluggable AD/RCA baselines, and reproducible `report.json` / `report.md` + `quality.json`.
+
+See [docs/DATA-CONTRACTS.md](docs/DATA-CONTRACTS.md) and [docs/adr/0003-cgo-free-go-parquet.md](docs/adr/0003-cgo-free-go-parquet.md).
+
+## Delivery Milestones
+
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **M1** | Data Path (`OTel Gateway -> NATS -> Go telemetry-sink -> R2 Parquet Zstd -> DuckDB local`) + Automated GHCR CD | **Done (Verified on Cloud R2)** |
+| **M2** | Alert fatigue reduction (`Incident Catalog`, `fingerprint` dedup, Maint Filter, Asset Graph correlator in `core-backend`) | Planned |
+| **M3** | `arimms_dp` 6-block local engine (Z-score, Drain3 `save_state`/`match()`, Fusion, PageRank RCA) + Qdrant Hybrid Search | Planned |
+| **M4** | Online `ai-runtime` (`:8090`) + Restate workflow (`120s/90s`) + Guardrail deterministic fallback | Planned |
+| **M5** | Knowledge Flywheel (`Verified Incident -> Qdrant + Golden Set`), offline MLflow Eval & `ReleaseManifest` promotion | Planned |
 
 ## Quickstart
 
 ```sh
 make help
-make check       # Full combo: Go build + validate + Go tests + Python pytest + import-linter + e2e-local
-make e2e-local   # Generates synthetic run, runs L0-L4 + quality.json + AD/RCA report.json/report.md + L0 replay
-make e2e         # Validates Compose stacks + tests live NATS JetStream provisioning (requires Docker)
-make up-obs      # Starts Compose attached to ar-imms_observability network
+make test-m1     # M1 check: Go ingestion tests + 4-layer import-linter + DuckDB contract/evolution/latency tests
+make build-sink  # Build CGO-free Go binary to bin/telemetry-sink
+make lint-arch   # Enforce 4-layer Python import-linter contracts
+make test-py     # Run full Python pytest suite
+make e2e-local   # Offline synth -> L2/L3/L4 -> quality.json + AD/RCA evaluation report
+make check       # Full combo: build-sink + test-go + test-py + lint-arch + e2e-local
+```
+
+### Querying Cloud R2 Locally (Read-Only Token)
+```python
+import os
+from datetime import datetime, timedelta, timezone
+from storage.duckdb_client import DuckDBReadOnlyClient
+from storage.store import R2Config
+
+client = DuckDBReadOnlyClient(
+    r2_config=R2Config(
+        endpoint=os.environ["R2_ENDPOINT"],
+        bucket=os.environ["R2_BUCKET"],            # "ar-imms"
+        access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+        secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        prefix="",
+    )
+)
+end = datetime.now(timezone.utc)
+rows = client.query_metrics_v1(node_id="node-07", start_utc=end - timedelta(hours=1), end_utc=end)
 ```
