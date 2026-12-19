@@ -111,3 +111,69 @@ func TestPartitionBufferSortsRowsBeforeParquetFlush(t *testing.T) {
 		t.Fatalf("rows not sorted by (node_id, event_time_utc): %+v", got)
 	}
 }
+
+func TestPartitionBufferFlushStalePreventsDoubleFlushRuntFiles(t *testing.T) {
+	ctx := context.Background()
+	lfs, err := uploader.NewLocalFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	curTime := time.Date(2026, 12, 19, 10, 9, 45, 0, time.UTC)
+	buf := NewPartitionBuffer(lfs, 2)
+	buf.nowFn = func() time.Time { return curTime }
+
+	// 09:45 -> maxRows=2 triggers an immediate flush (file #1).
+	if err := buf.AddMetrics(ctx, []normalize.MetricRecordV1{
+		{SchemaVersion: "1.0", EventTimeUTC: curTime, IngestedTimeUTC: curTime, NodeID: "node-1", MetricName: "cpu"},
+		{SchemaVersion: "1.0", EventTimeUTC: curTime, IngestedTimeUTC: curTime, NodeID: "node-1", MetricName: "mem"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 09:50 -> leftover scrape cycle arrives right after maxRows flush, plus a log record.
+	curTime = curTime.Add(5 * time.Second)
+	if err := buf.AddMetrics(ctx, []normalize.MetricRecordV1{
+		{SchemaVersion: "1.0", EventTimeUTC: curTime, IngestedTimeUTC: curTime, NodeID: "node-1", MetricName: "cpu"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.AddLogs(ctx, []normalize.LogRecordV1{
+		{SchemaVersion: "1.0", EventTimeUTC: curTime, IngestedTimeUTC: curTime, NodeID: "node-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 10:00 (10s later, when the old fixed ticker fired) -> MUST NOT flush runt files.
+	curTime = curTime.Add(10 * time.Second)
+	if err := buf.FlushStale(ctx, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mFiles, _ := lfs.List(ctx, "telemetry/v1/metrics")
+	lFiles, _ := lfs.List(ctx, "telemetry/v1/logs")
+	if len(mFiles) != 1 || len(lFiles) != 0 {
+		t.Fatalf("unexpected runt flush at +10s: metrics=%d logs=%d", len(mFiles), len(lFiles))
+	}
+
+	// 19:49 (9m59s since 09:50) -> still < 10m, must not flush yet.
+	curTime = time.Date(2026, 12, 19, 10, 19, 49, 0, time.UTC)
+	if err := buf.FlushStale(ctx, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mFiles, _ = lfs.List(ctx, "telemetry/v1/metrics")
+	lFiles, _ = lfs.List(ctx, "telemetry/v1/logs")
+	if len(mFiles) != 1 || len(lFiles) != 0 {
+		t.Fatalf("unexpected early flush at 9m59s: metrics=%d logs=%d", len(mFiles), len(lFiles))
+	}
+
+	// 19:50 (10m00s since 09:50) -> stale partitions flush cleanly.
+	curTime = time.Date(2026, 12, 19, 10, 19, 50, 0, time.UTC)
+	if err := buf.FlushStale(ctx, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mFiles, _ = lfs.List(ctx, "telemetry/v1/metrics")
+	lFiles, _ = lfs.List(ctx, "telemetry/v1/logs")
+	if len(mFiles) != 2 || len(lFiles) != 1 {
+		t.Fatalf("expected stale flush at 10m00s (metrics=2, logs=1), got metrics=%d logs=%d", len(mFiles), len(lFiles))
+	}
+}
