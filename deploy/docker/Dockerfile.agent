@@ -1,0 +1,14 @@
+FROM python:3.11-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.16 /uv /usr/local/bin/uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock* ./
+COPY src ./src
+RUN uv sync --frozen --extra runtime --no-dev || uv sync --extra runtime --no-dev
+
+COPY definitions ./definitions
+COPY schemas ./schemas
+
+ENV PATH="/app/.venv/bin:${PATH}"
+EXPOSE 8090
+CMD ["uvicorn", "ai_runtime.app:app", "--host", "0.0.0.0", "--port", "8090"]

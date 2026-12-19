@@ -1,0 +1,14 @@
+FROM golang:1.26.11-alpine AS builder
+WORKDIR /src
+COPY ingestion/go.mod ingestion/go.sum ./ingestion/
+RUN cd ingestion && go mod download
+COPY ingestion ./ingestion
+RUN cd ingestion && CGO_ENABLED=0 go build -o /out/telemetry-sink ./cmd/telemetry-sink
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=builder /out/telemetry-sink /usr/local/bin/telemetry-sink
+COPY definitions/leakage/denylist.yaml ./definitions/leakage/denylist.yaml
+EXPOSE 4318
+ENTRYPOINT ["/usr/local/bin/telemetry-sink"]

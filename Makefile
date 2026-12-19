@@ -1,4 +1,4 @@
-# AR-IMMS Data Platform Makefile (cross-platform: Linux/macOS + Windows w/ Git Bash or cmd)
+# AR-IMMS Data Platform & AI Runtime Makefile
 
 ifeq ($(OS),Windows_NT)
 	EXE := .exe
@@ -17,100 +17,76 @@ else
 endif
 
 ifeq ($(OS),Windows_NT)
-	TEST_GO_CMD = cd go && $(SET_NOCGO) go test ./...
+	TEST_GO_CMD = cd ingestion && $(SET_NOCGO) go test ./...
 else
-	TEST_GO_CMD = cd go && go test -race ./...
+	TEST_GO_CMD = cd ingestion && go test -race ./...
 endif
 
-DP_BIN := bin/dp$(EXE)
+SINK_BIN := bin/telemetry-sink$(EXE)
 DATA_ROOT ?= .local-data
-FIXTURE_DIR ?= testdata/fixtures/run-fixture-01
-RUN_ID ?= run-fixture-01
 SYNTH_RUN_ID ?= run-synth-01
 DATASET_ID ?= ds-synth-01
 EVAL_ID ?= eval-synth-01
 
-.PHONY: help build validate test-go test-go-race test-go-short py-sync test-py lint-arch run-local run-local-p2 replay-normalize e2e-local e2e up up-obs down check clean
+.PHONY: help build-sink test-go test-py test-m1 py-sync lint-arch run-agent run-sink run-local-p2 e2e-local up down check clean
 
 help:
-	@echo "AR-IMMS Data Platform - Available targets:"
-	@echo "  make build             Build CGO-free Go binary to $(DP_BIN)"
-	@echo "  make validate          Validate all YAML definitions against JSON schemas"
-	@echo "  make test-go           Run all Go tests (uses -race on Linux/macOS; CGO-free on Windows)"
-	@echo "  make test-go-race      Run Go tests with -race (requires gcc / CGO_ENABLED=1)"
-	@echo "  make test-go-short     Run fast Go unit tests (-short)"
-	@echo "  make py-sync           Install/sync Python uv environment"
-	@echo "  make test-py           Run all Python tests (pytest)"
-	@echo "  make lint-arch         Enforce Python anti-leakage import boundaries (import-linter)"
-	@echo "  make run-local         Run Go L0+L1 ingestion pipeline on $(FIXTURE_DIR)"
-	@echo "  make run-local-p2      Run Python synth + L2/L3a/L3b + quality gates on $(SYNTH_RUN_ID)"
-	@echo "  make replay-normalize  Recompute L1 from L0 for $(RUN_ID) (0 upstream calls)"
-	@echo "  make e2e-local         Full local E2E: Go L0/L1 + Python L2/L3/L4 + AD/RCA report + L0 replay"
-	@echo "  make e2e               Validate Compose stacks + run live JetStream NATS smoke if Docker is running"
-	@echo "  make up                Start standalone NATS JetStream + workers via Compose"
-	@echo "  make up-obs            Start Compose attached to ar-imms_observability network"
-	@echo "  make down              Stop Compose services"
-	@echo "  make check             Combo: build + validate + test-go + test-py + lint-arch + e2e-local"
-	@echo "  make clean             Remove build artifacts (bin/) and local test data ($(DATA_ROOT))"
+	@echo "AR-IMMS Data Platform & AI Runtime - Available targets:"
+	@echo "  make build-sink   Build CGO-free Go telemetry-sink binary to $(SINK_BIN)"
+	@echo "  make test-go      Run all Go ingestion tests"
+	@echo "  make py-sync      Install/sync Python dev environment via uv"
+	@echo "  make test-py      Run all Python tests (pytest)"
+	@echo "  make test-m1      Run M1 Go + DuckDB contract + lint-arch tests"
+	@echo "  make lint-arch    Enforce 4-layer import-linter boundaries"
+	@echo "  make run-agent    Start FastAPI ai-runtime locally on :8090"
+	@echo "  make run-sink     Build and run telemetry-sink locally"
+	@echo "  make e2e-local    Run offline synth + quality + dataset + evaluate"
+	@echo "  make up           Start ai-runtime + telemetry-sink via Compose"
+	@echo "  make down         Stop Compose services"
+	@echo "  make check        Combo: build-sink + test-go + test-py + lint-arch + e2e-local"
+	@echo "  make clean        Remove bin/ and $(DATA_ROOT)"
 
-build:
+build-sink:
 	$(MKDIR_BIN)
-	cd go && $(SET_NOCGO) go build -o ../$(DP_BIN) ./cmd/dp
-
-validate: build
-	$(DP_BIN) validate --definitions definitions --schemas schemas/definitions
+	cd ingestion && $(SET_NOCGO) go build -o ../$(SINK_BIN) ./cmd/telemetry-sink
 
 test-go:
 	$(TEST_GO_CMD)
 
-test-go-race:
-	cd go && go test -race ./...
-
-test-go-short:
-	cd go && $(SET_NOCGO) go test -short ./...
-
 py-sync:
-	cd python && uv sync
+	uv sync --group dev
 
 test-py:
-	cd python && uv run pytest -v
+	uv run pytest -v
 
 lint-arch:
-	cd python && uv run lint-imports
+	uv run lint-imports
 
-run-local: build
-	$(DP_BIN) run-local --definitions definitions --schemas schemas/definitions --fixture $(FIXTURE_DIR) --data-root $(DATA_ROOT)
+test-m1: test-go lint-arch
+	uv run pytest tests/test_m1_parquet_duckdb_contract.py -v
+
+run-agent:
+	uv run uvicorn ai_runtime.app:app --host 0.0.0.0 --port 8090
+
+run-sink: build-sink
+	$(SINK_BIN)
 
 run-local-p2:
-	cd python && uv run arimms-dp synth --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --run-id $(SYNTH_RUN_ID)
-	cd python && uv run arimms-dp run-local --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --run-id $(SYNTH_RUN_ID)
+	uv run arimms-dp synth --data-root $(DATA_ROOT) --definitions definitions --schemas schemas/definitions --run-id $(SYNTH_RUN_ID)
+	uv run arimms-dp run-local --data-root $(DATA_ROOT) --definitions definitions --schemas schemas/definitions --run-id $(SYNTH_RUN_ID)
 
-replay-normalize: build
-	$(DP_BIN) replay --from-stage normalize --local --run-id $(RUN_ID) --definitions definitions --schemas schemas/definitions --data-root $(DATA_ROOT)
-
-e2e-local: run-local run-local-p2 replay-normalize
-	cd python && uv run arimms-dp dataset --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --dataset-id $(DATASET_ID) --run-ids $(SYNTH_RUN_ID) --train-ratio 0.25
-	cd python && uv run arimms-dp evaluate --data-root ../$(DATA_ROOT) --definitions ../definitions --schemas ../schemas/definitions --dataset-id $(DATASET_ID) --eval-id $(EVAL_ID)
-
-e2e: build
-	docker compose -f compose.yaml config -q
-	docker compose -f compose.yaml -f compose.observability.yaml config -q
-	docker compose -f compose.cluster.yaml config -q
-	docker compose -f compose.yaml up -d nats --wait
-	$(DP_BIN) provision --nats-url nats://127.0.0.1:4222
-	docker compose -f compose.yaml down -v
+e2e-local: run-local-p2
+	uv run arimms-dp dataset --data-root $(DATA_ROOT) --definitions definitions --schemas schemas/definitions --dataset-id $(DATASET_ID) --run-ids $(SYNTH_RUN_ID) --train-ratio 0.25
+	uv run arimms-dp evaluate --data-root $(DATA_ROOT) --definitions definitions --schemas schemas/definitions --dataset-id $(DATASET_ID) --eval-id $(EVAL_ID)
 
 up:
 	docker compose -f compose.yaml up -d --build
 
-up-obs:
-	docker compose -f compose.yaml -f compose.observability.yaml up -d --build
-
 down:
 	docker compose -f compose.yaml down
 
-check: build validate test-go test-py lint-arch e2e-local
-	@echo "All Phase 1 + Phase 2 + Phase 3 checks passed."
+check: build-sink test-go test-py lint-arch e2e-local
+	@echo "All Go ingestion, Python, import-linter, and offline E2E checks passed."
 
 clean:
 	$(call RM_DIR,bin)

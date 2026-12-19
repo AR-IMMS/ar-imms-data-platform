@@ -1,162 +1,38 @@
-name: ar-imms-dp
-
 services:
-  nats:
-    image: nats:2.10-alpine
-    command: ["-c", "/etc/nats/nats-server.conf"]
+  ai-runtime:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.agent
+    container_name: ar-imms-ai-runtime
     ports:
-      - "127.0.0.1:${NATS_PORT:-4222}:4222"
-      - "127.0.0.1:${NATS_MON_PORT:-8222}:8222"
-    volumes:
-      - ./deploy/nats/nats-server.conf:/etc/nats/nats-server.conf:ro
-      - nats-data:/data/nats
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    networks: [dp-net]
-
-  dp-provision:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.go
-    command: ["provision", "--nats-url", "nats://nats:4222"]
-    depends_on:
-      nats:
-        condition: service_healthy
-    restart: "no"
-    networks: [dp-net]
-
-  dp-planner:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.go
-    command:
-      - "planner"
-      - "--nats-url"
-      - "nats://nats:4222"
-      - "--data-root"
-      - "/data/platform"
-      - "--definitions"
-      - "/app/definitions"
-      - "--schemas"
-      - "/app/schemas/definitions"
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-  dp-worker-extract:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.go
-    command:
-      - "worker"
-      - "--stage"
-      - "extract"
-      - "--nats-url"
-      - "nats://nats:4222"
-      - "--data-root"
-      - "/data/platform"
-      - "--definitions"
-      - "/app/definitions"
-      - "--schemas"
-      - "/app/schemas/definitions"
+      - "${SRE_AGENT_PORT:-8090}:8090"
     environment:
+      DP_DATA_ROOT: /data
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
       LOKI_URL: ${LOKI_URL:-http://loki:3100}
       TEMPO_URL: ${TEMPO_URL:-http://tempo:3200}
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-      - ${CHAOS_RUNS_DIR:-../ar-imms-infra/tools/chaos-runner/runs}:/runs:ro
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      CORE_CALLBACK_BASE_URL: ${CORE_CALLBACK_BASE_URL:-http://core-backend:3000}
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
-  dp-worker-normalize:
+  telemetry-sink:
     build:
       context: .
-      dockerfile: deploy/docker/Dockerfile.go
-    command:
-      - "worker"
-      - "--stage"
-      - "normalize"
-      - "--nats-url"
-      - "nats://nats:4222"
-      - "--data-root"
-      - "/data/platform"
-      - "--definitions"
-      - "/app/definitions"
-      - "--schemas"
-      - "/app/schemas/definitions"
+      dockerfile: deploy/docker/Dockerfile.sink
+    container_name: ar-imms-telemetry-sink
+    environment:
+      NATS_URL: ${NATS_URL:-nats://nats:4222}
+      SINK_OUTPUT_MODE: ${SINK_OUTPUT_MODE:-local}
+      DP_DATA_ROOT: /data
+      DENYLIST_PATH: /app/definitions/leakage/denylist.yaml
     volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-  dp-worker-align:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.python
-    command: ["worker", "--stage", "align", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-  dp-worker-enrich:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.python
-    command: ["worker", "--stage", "enrich", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-  dp-worker-features:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.python
-    command: ["worker", "--stage", "features", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-  dp-worker-labels:
-    build:
-      context: .
-      dockerfile: deploy/docker/Dockerfile.python
-    command: ["worker", "--stage", "labels", "--nats-url", "nats://nats:4222", "--data-root", "/data/platform"]
-    volumes:
-      - ${DP_DATA_ROOT:-./data}:/data/platform
-    depends_on:
-      dp-provision:
-        condition: service_completed_successfully
-    restart: unless-stopped
-    networks: [dp-net]
-
-networks:
-  dp-net: {}
+      - dp_data:/data
+    mem_limit: 128m
 
 volumes:
-  nats-data: {}
+  dp_data:

@@ -89,3 +89,21 @@ Schemas live in `schemas/tables/*.json`. Schema evolution is **additive-only**, 
 1. **Drain3 Log Template IDs (Phase 2):** Template identifiers MUST be deterministic hashes of the normalized template pattern: `sha256(normalized_template_pattern)[:12]`. Auto-incrementing IDs (`T1`, `T2`, ...) are forbidden because they vary with log arrival order across experiments.
 2. **Worker Heartbeats (Phase 1 & 2):** Both Go workers and Python workers running DuckDB/Drain3 MUST emit periodic `msg.InProgress()` heartbeats every `AckWait / 3` until task completion or failure.
 3. **L0 Replay (`dp replay --from-stage normalize`):** Recomputes L1 (and downstream stages) exclusively from L0 `_MANIFEST.json` artifacts on disk using current definition hashes (including updated `LeakageDenylist`), performing **zero** network calls to upstream sources.
+
+---
+
+## 6. Telemetry L1 v1 (`telemetry/v1/metrics` & `telemetry/v1/logs`)
+
+24/7 Telemetry Data Path (`NATS JetStream -> Go telemetry-sink -> Parquet Zstd on R2 -> DuckDB`):
+
+- **Path Prefix & Partitioning (Clean Versioning):**
+  - `telemetry/v1/metrics/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+  - `telemetry/v1/logs/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+- **Strict Producer (`ingestion/normalize/`):**
+  - Requires non-empty `ar_imms.node_id` (`node_id`) and positive `timeUnixNano` (`event_time_utc`). Invalid payloads are rejected to `dp.dlq.telemetry` (`consumer.ErrPermanent`).
+  - Separates `event_time_utc` from `ingested_time_utc` (`TIMESTAMP(MICROS, UTC)`).
+  - Preserves explicit `NULL` (`*float64`, `*string`) and stores dynamic OTel labels in `MAP<STRING, STRING>`.
+  - Normalizes log `severity` to `DEBUG | INFO | WARN | ERROR | FATAL` or `NULL` (no `is_error` boolean).
+- **Tolerant Consumer (`src/storage/duckdb_client.py`):**
+  - Always reads with `read_parquet(..., union_by_name = true)`.
+  - Never uses `SELECT *`; always projects explicit v1 columns.
