@@ -76,6 +76,9 @@ def build_incident_brief(
     )
     verified_refs = _collect_verified_refs(snapshot, evidence, knowledge)
 
+    feature_set_hash = evidence.ext.get("feature_set_hash")
+    brief_ext = {"feature_set_hash": feature_set_hash} if feature_set_hash else {}
+
     # Abstain when neither telemetry anomalies nor relevant runbooks exist.
     if not evidence.findings and knowledge.abstained:
         return IncidentBriefV1(
@@ -90,6 +93,7 @@ def build_incident_brief(
             evidence_refs=verified_refs,
             missing_data=evidence.missing_data,
             release_id=release_id,
+            ext=brief_ext,
         )
 
     # Attempt optional LLM synthesis; any failure degrades safely to deterministic arimms_dp output.
@@ -137,4 +141,5 @@ def build_incident_brief(
         missing_data=evidence.missing_data,
         worklog_draft=worklog,
         release_id=release_id,
+        ext=brief_ext,
     )

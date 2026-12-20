@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -10,8 +12,26 @@ from typing import Any
 import numpy as np
 
 from arimms_dp.fusion import normalize_score
+from arimms_dp.metrics.features.transforms import causal_ewma_slope
 from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
+
+SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
+    "version": "v1.1",
+    "baseline": "macro_t_minus_24h_median_mad",
+    "fallback_baseline": "meso_first_25pct",
+    "z_threshold": 3.5,
+    "transforms": [
+        {"op": "robust_zscore", "scale_floor": 1e-3},
+        {"op": "causal_ewma_slope", "alpha": 0.3, "window_steps": 4, "drift_z_threshold": 2.5},
+    ],
+}
+
+
+def compute_feature_set_hash(spec: dict[str, Any] | None = None) -> str:
+    """Return a deterministic SHA-256 hash identifying the active feature spec."""
+    payload = json.dumps(spec or SNAPSHOT_FEATURE_SPEC, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _ms_to_iso(ts_ms: int) -> str:
@@ -74,14 +94,27 @@ def score_snapshot_metrics(
         # Floor avoids dividing by zero on nearly flat healthy metrics.
         scale = max(1.4826 * mad, 1e-3)
 
+        arr_meso = np.asarray([v for _, v in series], dtype=np.float64)
+        slopes = causal_ewma_slope(arr_meso, alpha=0.3, window_steps=4)
+        finite_slopes = slopes[np.isfinite(slopes)]
+        peak_slope = float(np.max(np.abs(finite_slopes))) if finite_slopes.size > 0 else 0.0
+
         first_breach_ts: int | None = None
         peak_z = 0.0
         peak_val = median
-        for ts_ms, val in series:
+        breach_reason = "z"
+        for idx, (ts_ms, val) in enumerate(series):
             z = abs(val - median) / scale
-            if z >= z_threshold:
+            slope_val = slopes[idx]
+            is_drift = (
+                math.isfinite(float(slope_val))
+                and abs(float(slope_val)) >= (0.35 * scale)
+                and z >= 2.5
+            )
+            if z >= z_threshold or is_drift:
                 if first_breach_ts is None:
                     first_breach_ts = ts_ms
+                    breach_reason = "z" if z >= z_threshold else "ewma_slope"
                 if z > peak_z:
                     peak_z = z
                     peak_val = val
@@ -96,7 +129,7 @@ def score_snapshot_metrics(
                 signal_name=metric_name,
                 onset_at=_ms_to_iso(first_breach_ts),
                 score=round(normalize_score(peak_z, scale=6.0), 4),
-                deviation=f"z={peak_z:.2f}",
+                deviation=f"z={peak_z:.2f},slope={peak_slope:.3f} ({breach_reason})",
                 observed=round(peak_val, 4),
                 baseline=round(median, 4),
                 evidence=EvidenceRef(

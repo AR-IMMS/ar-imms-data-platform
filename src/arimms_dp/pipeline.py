@@ -8,7 +8,7 @@ from typing import Any
 
 from arimms_dp.fusion import fuse_chronological_findings
 from arimms_dp.logs.snapshot_scorer import score_snapshot_logs
-from arimms_dp.metrics.snapshot_scorer import score_snapshot_metrics
+from arimms_dp.metrics.snapshot_scorer import compute_feature_set_hash, score_snapshot_metrics
 from arimms_dp.rca.pagerank import TopologyPageRankRanker
 from arimms_dp.router import assess_freshness, infer_signal_profile
 from arimms_dp.traces_events.snapshot_scorer import score_snapshot_traces_and_events
@@ -148,4 +148,5 @@ def run_arimms_dp(
         rca_hypotheses=hypotheses,
         missing_data=sorted(set(missing_data)),
         not_applicable=sorted(set(not_applicable)),
+        ext={"feature_set_hash": compute_feature_set_hash()},
     )
