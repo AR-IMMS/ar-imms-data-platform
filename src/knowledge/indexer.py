@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from contracts.manifest import IncidentCase
+from contracts.v1 import IncidentCaseV1 as IncidentCase
 
 
 @dataclass(frozen=True)

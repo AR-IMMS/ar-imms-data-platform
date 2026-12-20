@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from contracts.manifest import ReleaseManifest
+from contracts.v1 import ReleaseManifestV1 as ReleaseManifest
 
 
 def build_release_manifest(

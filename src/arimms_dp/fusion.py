@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Iterable
 
-from contracts.investigation import AnomalyFinding
+from contracts.v1 import AnomalyFindingV1 as AnomalyFinding
 
 
 def normalize_score(raw_value: float, scale: float = 6.0) -> float:
