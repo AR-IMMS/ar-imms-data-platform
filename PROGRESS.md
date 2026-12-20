@@ -27,27 +27,39 @@
   - [x] `core-backend` (`dev`): Wire `MaintenanceModule`, `MAINTENANCE_MONGO_MIGRATIONS`, `TICKET_WORKFLOW_LINKS_PORT`, and `api/v1/maintenance.yaml` (`9bc06bc`)
   - [x] `shared-docs`: Add `maintenance-v1.openapi.yaml` and align `monitoring-incident-v1.openapi.yaml` (`580c642`)
   - [x] Verification gates green (`yaml.safe_load`, `tsc`, `eslint`, architecture 0 new violations, `prettier`, Jest 189/189 suites / 1,085 tests, `nest build`)
-- [ ] **Phase 5 — Knowledge Flywheel, Real-Dataset Eval, Release Gate & End-User Review**
+- [x] **Phase 5 — Knowledge Flywheel, Real-Dataset Eval, Release Gate & End-User Review**
+  - [x] `ar-imms-data-platform`: `src/knowledge/feedback_consumer.py` + `tests/test_feedback_flywheel.py` (`8855270`) — verified-only Qdrant guard, drift counters, DIP golden archive callback, optional NATS helper
+  - [x] `ar-imms-data-platform`: `notebooks/01_thermal_burst_feature_exploration.ipynb`, promoted `causal_ewma_slope` into `src/arimms_dp/` with `feature_set_hash` propagated to `EvidenceBundleV1.ext` & `IncidentBriefV1.ext` (`dc8d673`)
+  - [x] `ar-imms-data-platform`: 4-edge `configs/topology_enrichment.yaml` + subset adapters (`rcaeval`, `smd`, `loghub`, `live_r2`) (`010fea5`, moved from `definitions/` to `configs/`)
+  - [x] `ar-imms-data-platform`: Curbed single-child hub bias in `TopologyPageRankRanker` (`86d652c`)
+  - [x] `ar-imms-data-platform`: Unified snapshot eval harness, offline SQLite MLflow 3.x tracking, immutable `ReleaseManifestV1` promote/rollback CLI & `Makefile` (`test-p5`, `eval-snapshots`) (`410d5e5`)
+  - [x] `ar-imms-data-platform`: Live Docker Qdrant + Gemini 2.5 Flash E2E report (`docs/reports/e2e-phase5-full-platform.md`, `c4d1603`)
+  - [x] `ar-imms-data-platform`: Concise English end-user guide (`docs/END-USER-GUIDE.md`) + Customer End-User Reviewer subagent report & resolution matrix (`docs/reports/customer-review-end-user-docs.md`, `2639fdf`)
+  - [x] `shared-docs`: Aligned `monitoring-incident-v1.openapi.yaml` `ticket-draft` (`REMEDIATING`) and `/severity`, `/investigations` error responses (`70adf52`)
 
 ## Verification Log
 
 | Phase | Repo | Command | Result |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 | `ar-imms-data-platform` | `uv run lint-imports` | **PASS** (4 kept, 0 broken) |
 | 1 | `ar-imms-data-platform` | `uv run pytest -v` | **PASS** (35 passed in 23.86s) |
 | 1 | `ar-imms-data-platform` | `cd ingestion && CGO_ENABLED=0 go test ./...` | **PASS** (all packages ok) |
 | 1 | `core-backend` | `pnpm typecheck && pnpm lint && pnpm format:check` | **PASS** (`tsc`, `eslint`, architecture 0 new violations, `prettier`) |
 | 1 | `core-backend` | `pnpm exec jest --runInBand --testPathIgnorePatterns='\.worktrees' && pnpm build` | **PASS** (173 suites / 1,033 tests passed; `nest build` ok). Note: 12 unrelated failures existed only inside pre-existing `.worktrees/fleet-bootstrap-installer/`. |
 | 1 | `ar-imms-infra` | `yaml.safe_load` + `git status --short` | **PASS** (pre-existing local/staged edits untouched) |
-| 1 | `shared-docs` | `export_v1_json_schemas` + `git status --short` | **PASS** (4 schemas exported; pre-existing `README.md`, `architecture/README.md`, `audit-data-featuring-ai-2026-12.md` preserved) |
+| 1 | `shared-docs` | `export_v1_json_schemas` + `git status --short` | **PASS** (4 schemas exported; pre-existing dirty files preserved) |
 | 2 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v` | **PASS** (4 kept, 0 broken; 41 passed in 33.54s) |
 | 2 | `ar-imms-data-platform` | `arimms-dp synth -> run-local -> dataset -> evaluate` | **PASS** (`quality_passed=True`, `ds-synth-01`, `eval-synth-01`) |
 | 3 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v` | **PASS** (4 kept, 0 broken; 47 passed offline) |
 | 3 | Live Qdrant + Gemini 2.5 Flash | `e2e_phase3.py` (Scenarios A/B/C) | **PASS** (A=`ok` 2.69s, B=`degraded`, C=`abstain`, snapshot created) |
+| 4 | `core-backend` | `pnpm typecheck && pnpm lint && prettier --check && jest && pnpm build` | **PASS** (architecture 0 new violations; 189 suites / 1,085 tests passed; `nest build` ok) |
+| 4 | `shared-docs` & `core-backend` | `yaml.safe_load` (OpenAPI v1 specs) | **PASS** (`OpenAPI YAML OK`) |
+| 5 | Live Qdrant + Gemini 2.5 Flash + MLflow | `e2e_phase5.py` | **PASS** (`gate_passed=true`, `event_f1=1.0`, `rca_top1=1.0`, `normal_false_alarm_rate=0.0`, promote/rollback + flywheel ok) |
+| 5 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v && go test ./... && eval-snapshots` | **PASS** (4 kept, 0 broken; 58 passed in 36.59s; Go ok; `eval-snapshots gate_passed=True`) |
 
 ## Commit Ledger (No Push)
 
-- `ar-imms-data-platform`: `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`, `db368c2`, `93a4fab`, `e8a4a79`, `52a3940`
-- `ar-imms-infra`: `09088a7`, `62c8546`
-- `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`)
-- `shared-docs`: `9bff370`
+- `ar-imms-data-platform` (`main`): `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`, `db368c2`, `93a4fab`, `e8a4a79`, `52a3940`, `0268263`, `5183055`, `8855270`, `dc8d673`, `010fea5`, `86d652c`, `410d5e5`, `c4d1603`, `2639fdf` (+ final config move & progress commits)
+- `ar-imms-infra` (`main`): `09088a7`, `62c8546`
+- `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`), `f07f169`, `e79b2e2`, `258e46a`, `d9fc653`, `3a4f50d`, `9bc06bc` (backup tag: `backup/pre-split-maintenance`)
+- `shared-docs` (`main`): `9bff370`, `580c642`, `70adf52`
