@@ -9,6 +9,7 @@ from storage.store import (
     R2Config,
     R2Store,
     Store,
+    StoredObject,
     StoreError,
 )
 
@@ -23,6 +24,7 @@ __all__ = [
     "R2Config",
     "R2Store",
     "Store",
+    "StoredObject",
     "StoreError",
     "parse_experiment_id",
 ]

@@ -113,6 +113,7 @@ type = "forbidden"
 source_modules = ["ai_runtime"]
 forbidden_modules = [
     "storage.store",
+    "storage.compaction",
     "storage.manifest",
     "storage.parquet_io",
     "storage.gt_reader",
