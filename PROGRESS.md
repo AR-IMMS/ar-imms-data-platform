@@ -37,6 +37,14 @@
   - [x] `ar-imms-data-platform`: Concise English end-user guide (`docs/END-USER-GUIDE.md`) + Customer End-User Reviewer subagent report & resolution matrix (`docs/reports/customer-review-end-user-docs.md`, `2639fdf`)
   - [x] `shared-docs`: Aligned `monitoring-incident-v1.openapi.yaml` `ticket-draft` (`REMEDIATING`) and `/severity`, `/investigations` error responses (`70adf52`)
 
+- [x] **Gap Remediation — Live Runtime Wiring, Product Backlog, Real Subsets & Live Docker E2E**
+  - [x] `ar-imms-data-platform`: async `202` callback compatibility (`submitInvestigationSchema`), fail-closed `SRE_AGENT_DISPATCH_TOKEN`, `R2Store`/MinIO snapshot provider, and `nats-py` background `FeedbackFlywheelConsumer` (`faf946c`)
+  - [x] `ar-imms-data-platform`: real subset dataset fetcher (`SMD` 7d × 2, `LogHub` `HDFS_2k`/`BGL_2k`, live Prometheus Parquet 122 rows; RCAEval GitHub archive `404`), honest benchmark report (`gate_passed=false`), `.gitignore` (`mlruns/`, `*.db`), Qdrant `v1.16.3` in `compose.yaml` (`5ac27c7`)
+  - [x] `ar-imms-data-platform`: updated `docs/END-USER-GUIDE.md` (`cf65cd9`) and live Docker full-stack E2E report (`docs/reports/e2e-live-docker-fullstack.md`)
+  - [x] `core-backend` (`dev`): `FeedbackOutboxNatsConsumer` (`b49d627`), manual asset `maintenance-state` endpoint (`433f49a`), maintenance compensating rollback & `Idempotency-Key` TTL migration (`9fc92f9`), RFC Problem Details Zod alignment & OpenAPI (`5448f86`)
+  - [x] `shared-docs`: maintenance `Idempotency-Key` & service token OpenAPI alignment (`6591954`)
+  - [x] `ar-imms-infra`: Qdrant `v1.16.3` + MinIO `ar-imms-snapshots` + `sre-agent` NATS/MinIO wiring + `deployment.py` (`bb4cbc0`), replaced removed Docker Hub `minio/minio` defaults with `pgsty/minio:latest` / `pgsty/mc:latest` (`826fda2`)
+
 ## Verification Log
 
 | Phase | Repo | Command | Result |
@@ -56,10 +64,13 @@
 | 4 | `shared-docs` & `core-backend` | `yaml.safe_load` (OpenAPI v1 specs) | **PASS** (`OpenAPI YAML OK`) |
 | 5 | Live Qdrant + Gemini 2.5 Flash + MLflow | `e2e_phase5.py` | **PASS** (`gate_passed=true`, `event_f1=1.0`, `rca_top1=1.0`, `normal_false_alarm_rate=0.0`, promote/rollback + flywheel ok) |
 | 5 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v && go test ./... && eval-snapshots` | **PASS** (4 kept, 0 broken; 58 passed in 36.59s; Go ok; `eval-snapshots gate_passed=True`) |
+| Gap | `core-backend` | `OpenAPI YAML`, `tsc --noEmit`, `eslint`, `check-architecture`, `jest`, `nest build` | **PASS** (0 new arch violations; 190/190 suites, 1,090/1,090 tests; `nest build` ok) |
+| Gap | `ar-imms-data-platform` | `arimms-dp eval-snapshots` (real SMD + LogHub + live Prometheus) | **HONEST FAIL (`gate_passed=false`, `EXIT=1`)** — `event_f1=0.6667`, `normal_false_alarm_rate=0.6667`, `rca_top1=0.75`, `citation_groundedness=1.0`, `abstain_accuracy=0.3333` (see `docs/reports/eval-real-datasets-benchmark.md`) |
+| Gap | Live Docker stack (`ar-imms`) | Service-to-service E2E (`Grafana -> core -> sre-agent 202 -> MinIO v1/v2 -> callback 409 -> NATS -> Qdrant incident_cases`) | **PASS** (6/6 health HTTP 200, migration `20261221T060000Z` applied, Restate registered, verified indexed & unverified rejected; JWT human login skipped due to rotated `it-admin` password; Qdrant `1.20.1` vs `1.16.3` warning logged) |
 
 ## Commit Ledger (No Push)
 
-- `ar-imms-data-platform` (`main`): `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`, `db368c2`, `93a4fab`, `e8a4a79`, `52a3940`, `0268263`, `5183055`, `8855270`, `dc8d673`, `010fea5`, `86d652c`, `410d5e5`, `c4d1603`, `2639fdf` (+ final config move & progress commits)
-- `ar-imms-infra` (`main`): `09088a7`, `62c8546`
-- `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`), `f07f169`, `e79b2e2`, `258e46a`, `d9fc653`, `3a4f50d`, `9bc06bc` (backup tag: `backup/pre-split-maintenance`)
-- `shared-docs` (`main`): `9bff370`, `580c642`, `70adf52`
+- `ar-imms-data-platform` (`main`): `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`, `db368c2`, `93a4fab`, `e8a4a79`, `52a3940`, `0268263`, `5183055`, `8855270`, `dc8d673`, `010fea5`, `86d652c`, `410d5e5`, `c4d1603`, `2639fdf`, `faf946c`, `5ac27c7`, `cf65cd9` (+ live E2E report & progress commits)
+- `ar-imms-infra` (`main`): `09088a7`, `62c8546`, `bb4cbc0`, `826fda2`
+- `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`), `f07f169`, `e79b2e2`, `258e46a`, `d9fc653`, `3a4f50d`, `9bc06bc`, `b49d627`, `433f49a`, `9fc92f9`, `5448f86` (backup tag: `backup/pre-split-maintenance`)
+- `shared-docs` (`main`): `9bff370`, `580c642`, `70adf52`, `6591954`
