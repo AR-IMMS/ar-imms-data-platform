@@ -22,7 +22,7 @@
 
 - **Opt-in Asset Locking:** Maintenance Activities lock referenced assets into `MAINTENANCE` on `start` only when `requires_asset_lock: true` (requires non-empty `asset_ids`, else HTTP `400`).
 - **Safe Unlocking:** `complete` unlocks an asset back to `ACTIVE` only when no other locking `IN_PROGRESS` activity shares it. `abort` **never** auto-unlocks assets. `cancel` **never** touches asset lifecycle state.
-- **Partial Lock & Manual Unlock Caveat:** `start` commits `IN_PROGRESS` before calling `AssetTopologyMaintenanceCommands` for each asset in a loop; if locking asset *N* fails, the activity stays `IN_PROGRESS` with earlier assets already locked. No public HTTP endpoint exists yet on `asset-topology` to manually transition an asset from `MAINTENANCE` back to `ACTIVE` — manual recovery currently requires an internal `AssetTopologyMaintenanceCommands` call / admin runbook.
+- **Partial Lock & Manual Unlock:** If locking asset *N* fails during `start`, previously locked assets are best-effort restored to `ACTIVE` (when no other locking activity shares them) and the activity reverts to `PLANNED`. After an `abort` (never auto-unlocked), unlock manually via `POST /api/v1/asset-topology/assets/{asset_id}/maintenance-state` (`maintenance:manage`, body `{ "target_state": "ACTIVE", "reason": "...", "ticket_id": "..." }`).
 - **No Silent Auto-Closure:** Completing or aborting a Maintenance Activity **never** auto-resolves an Incident or auto-closes a Ticket.
 - **No Memory Poisoning:** Unverified feedback increments drift counters only and is rejected from Qdrant indexing.
 - **Bounded AI Execution:** Expansion is hard-capped at **Round 2** (fixed `6h`/`24h` windows) with a 120s Restate workflow timeout.
@@ -32,8 +32,8 @@
 
 - **Auth:** Human endpoints require `Authorization: Bearer <HumanAccessToken>` plus the IAM permission listed below. Service endpoints (`POST /monitoring/alerts/grafana`, `POST /incidents/{id}/investigations`) verify static bearer tokens via `MONITORING_GRAFANA_WEBHOOK_TOKEN` and `MONITORING_SRE_AGENT_TOKEN`.
 - **Pagination & Correlation:** List endpoints accept `cursor`, `page_size` (`1–100`, default `20`), and optional `X-Request-Id`.
-- **Validation Errors:** `incidents` and `maintenance` return HTTP `400` with `{ message, errors: [{ path, code, message }] }`. (Alignment with RFC Problem Details `field[]` in `core-api-baseline.openapi.yaml` is tracked separately.)
-- **Idempotency:** Supported via `Idempotency-Key` header (max 255 chars; payload mismatch returns `409`) on Grafana ingress and Incident mutations (`confirm`, `dismiss`, `investigate`, `ticket-draft`, `resolve`, `close`, `feedback`). **Maintenance endpoints do not support `Idempotency-Key`.**
+- **Validation Errors:** `incidents` and `maintenance` return standard RFC Problem Details HTTP `400` (`{ code: "VALIDATION_ERROR", errors: [{ field: [...], code, message }] }`) matching `core-api-baseline.openapi.yaml`.
+- **Idempotency:** Supported via `Idempotency-Key` header (max 255 chars; 24h TTL; payload mismatch returns `409`) on Grafana ingress, Incident mutations (`confirm`, `dismiss`, `investigate`, `ticket-draft`, `resolve`, `close`, `feedback`), and Maintenance mutations (`create`, `start`, `complete`, `abort`, `cancel`).
 
 ### Monitoring & Incidents
 
