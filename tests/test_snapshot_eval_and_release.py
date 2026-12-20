@@ -40,7 +40,7 @@ class _FakeLLM:
 
 def test_unified_snapshot_eval_passes_gate_and_logs_offline_mlflow(tmp_path: Path):
     store = LocalFSStore(tmp_path / "data")
-    enrichment = Path(__file__).resolve().parents[1] / "definitions" / "topology_enrichment.yaml"
+    enrichment = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
     runbooks_dir = Path(__file__).resolve().parents[1] / "definitions" / "runbooks"
 
     qclient = QdrantClient(location=":memory:")

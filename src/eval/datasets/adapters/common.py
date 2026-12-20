@@ -29,7 +29,7 @@ from snapshot_builder.schemas import (
 from storage.store import Store
 
 ACTIVE_EDGES = frozenset({"contains", "runs_on", "depends_on", "cooled_by"})
-DEFAULT_ENRICHMENT_PATH = Path("definitions/topology_enrichment.yaml")
+DEFAULT_ENRICHMENT_PATH = Path("configs/topology_enrichment.yaml")
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class GoldenCaseRef:
 
 
 def load_topology_enrichment(path: Path | None = None) -> dict[str, Any]:
-    """Load and validate ``definitions/topology_enrichment.yaml`` (zero PDU/powered_by)."""
+    """Load and validate ``configs/topology_enrichment.yaml`` (zero PDU/powered_by)."""
     cfg_path = path or DEFAULT_ENRICHMENT_PATH
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):

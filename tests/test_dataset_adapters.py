@@ -49,7 +49,7 @@ def _assert_snapshot_clean_and_runnable(store: LocalFSStore, manifest_uri: str, 
 
 
 def test_topology_enrichment_excludes_pdu_and_powered_by():
-    enrichment_path = Path(__file__).resolve().parents[1] / "definitions" / "topology_enrichment.yaml"
+    enrichment_path = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
     cfg = load_topology_enrichment(enrichment_path)
     assert set(cfg["allowed_edges"]) == _ALLOWED_EDGES
     raw = enrichment_path.read_text(encoding="utf-8").lower()
@@ -59,7 +59,7 @@ def test_topology_enrichment_excludes_pdu_and_powered_by():
 
 def test_all_four_adapters_emit_valid_4edge_snapshots(tmp_path: Path):
     store = LocalFSStore(tmp_path)
-    enrichment_path = Path(__file__).resolve().parents[1] / "definitions" / "topology_enrichment.yaml"
+    enrichment_path = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
 
     # Seed a tiny closed telemetry/v1 Parquet file to exercise live_r2 adapter.
     tbl = pa.Table.from_pylist(

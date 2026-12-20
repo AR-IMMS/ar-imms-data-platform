@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             from eval.harness.snapshot_eval import evaluate_golden_snapshots
 
-            enrichment = Path(args.definitions) / "topology_enrichment.yaml"
+            enrichment = Path("configs/topology_enrichment.yaml")
             cases = [
                 *load_rcaeval_subset(store, enrichment_path=enrichment),
                 *load_smd_subset(store, enrichment_path=enrichment),
