@@ -1,0 +1,219 @@
+"""Feedback flywheel consumer turning verified operator feedback into trusted memory.
+
+Accepts either a ``core-backend`` ``BusinessFactEnvelope`` for
+``incidents.feedback.submitted`` (v1) or a direct ``OperatorFeedbackV1`` payload.
+Only records with ``verified_by_engineer=True`` enter Qdrant ``incident_cases``;
+unverified feedback is counted for drift monitoring and rejected from indexing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from contracts.v1 import IncidentCaseV1, OperatorFeedbackV1
+from knowledge.flywheel import promote_verified_incident
+from knowledge.indexer import KnowledgeIndexer
+
+logger = logging.getLogger(__name__)
+
+FEEDBACK_NATS_SUBJECT = "incidents.feedback.submitted.v1"
+FEEDBACK_EVENT_TYPE = "incidents.feedback.submitted"
+
+GoldenArchiveCallback = Callable[[OperatorFeedbackV1, IncidentCaseV1], None]
+CaseContextResolver = Callable[[str], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class FeedbackOutcome:
+    """Result of processing a single operator feedback event."""
+
+    incident_id: str
+    label: str
+    verified_by_engineer: bool
+    indexed: bool
+    archived: bool
+    reason: str
+    case: IncidentCaseV1 | None = None
+
+
+@dataclass
+class DriftCounters:
+    """In-memory drift counters keyed by ``OperatorFeedbackV1.label``."""
+
+    accurate: int = 0
+    false_positive: int = 0
+    wrong_rca: int = 0
+    unhelpful_checklist: int = 0
+    verified_total: int = 0
+    unverified_total: int = 0
+    indexed_total: int = 0
+
+    def record(self, label: str, *, verified: bool, indexed: bool) -> None:
+        if hasattr(self, label):
+            setattr(self, label, int(getattr(self, label)) + 1)
+        if verified:
+            self.verified_total += 1
+        else:
+            self.unverified_total += 1
+        if indexed:
+            self.indexed_total += 1
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "accurate": self.accurate,
+            "false_positive": self.false_positive,
+            "wrong_rca": self.wrong_rca,
+            "unhelpful_checklist": self.unhelpful_checklist,
+            "verified_total": self.verified_total,
+            "unverified_total": self.unverified_total,
+            "indexed_total": self.indexed_total,
+        }
+
+
+def parse_feedback_event(raw: dict[str, Any] | OperatorFeedbackV1) -> OperatorFeedbackV1:
+    """Normalize a ``BusinessFactEnvelope`` or raw dict into ``OperatorFeedbackV1``."""
+    if isinstance(raw, OperatorFeedbackV1):
+        return raw
+    if not isinstance(raw, dict):
+        raise ValueError("feedback event must be a dict or OperatorFeedbackV1")
+    payload = raw.get("payload") if raw.get("event_type") == FEEDBACK_EVENT_TYPE else raw
+    if not isinstance(payload, dict):
+        raise ValueError("feedback envelope is missing object 'payload'")
+    data = dict(payload)
+    data.setdefault("schema", "OperatorFeedbackV1")
+    return OperatorFeedbackV1.model_validate(data)
+
+
+@dataclass
+class FeedbackFlywheelConsumer:
+    """Processes operator feedback while preventing memory poisoning in Qdrant."""
+
+    indexer: KnowledgeIndexer
+    collection: str = "incident_cases"
+    golden_archive_cb: GoldenArchiveCallback | None = None
+    context_resolver: CaseContextResolver | None = None
+    drift: DriftCounters = field(default_factory=DriftCounters)
+
+    def handle_event(
+        self,
+        raw_event: dict[str, Any] | OperatorFeedbackV1,
+        *,
+        asset_type: str = "server",
+        service: str | None = None,
+        rack_zone: str | None = None,
+        env: str = "prod",
+        symptoms_summary: str | None = None,
+        resolution_time_minutes: int | None = None,
+    ) -> FeedbackOutcome:
+        """Process one feedback event, update drift counters, and index if verified."""
+        feedback = parse_feedback_event(raw_event)
+
+        if not feedback.verified_by_engineer:
+            self.drift.record(feedback.label, verified=False, indexed=False)
+            return FeedbackOutcome(
+                incident_id=feedback.incident_id,
+                label=feedback.label,
+                verified_by_engineer=False,
+                indexed=False,
+                archived=False,
+                reason="unverified_rejected_from_qdrant",
+            )
+
+        if feedback.label == "false_positive":
+            self.drift.record(feedback.label, verified=True, indexed=False)
+            return FeedbackOutcome(
+                incident_id=feedback.incident_id,
+                label=feedback.label,
+                verified_by_engineer=True,
+                indexed=False,
+                archived=False,
+                reason="false_positive_not_indexed_as_incident_case",
+            )
+
+        root_cause = (feedback.confirmed_root_cause or "").strip()
+        if not root_cause:
+            self.drift.record(feedback.label, verified=True, indexed=False)
+            return FeedbackOutcome(
+                incident_id=feedback.incident_id,
+                label=feedback.label,
+                verified_by_engineer=True,
+                indexed=False,
+                archived=False,
+                reason="missing_confirmed_root_cause",
+            )
+
+        resolved_ctx = self.context_resolver(feedback.incident_id) if self.context_resolver else {}
+        case = IncidentCaseV1(
+            incident_id=feedback.incident_id,
+            asset_type=str(resolved_ctx.get("asset_type") or asset_type),
+            service=resolved_ctx.get("service", service),
+            rack_zone=resolved_ctx.get("rack_zone", rack_zone),
+            env=str(resolved_ctx.get("env") or env),
+            symptoms_summary=str(
+                resolved_ctx.get("symptoms_summary")
+                or symptoms_summary
+                or feedback.notes
+                or f"Incident {feedback.incident_id} ({feedback.label})"
+            ),
+            confirmed_root_cause=root_cause,
+            effective_steps=list(feedback.effective_steps),
+            resolution_time_minutes=resolved_ctx.get(
+                "resolution_time_minutes", resolution_time_minutes
+            ),
+            verified_by_engineer=True,
+        )
+
+        promote_verified_incident(self.indexer, case, collection=self.collection)
+
+        archived = False
+        if self.golden_archive_cb is not None:
+            self.golden_archive_cb(feedback, case)
+            archived = True
+
+        self.drift.record(feedback.label, verified=True, indexed=True)
+        return FeedbackOutcome(
+            incident_id=feedback.incident_id,
+            label=feedback.label,
+            verified_by_engineer=True,
+            indexed=True,
+            archived=archived,
+            reason="verified_and_indexed",
+            case=case,
+        )
+
+
+async def subscribe_feedback_nats(
+    nats_url: str,
+    consumer: FeedbackFlywheelConsumer,
+    *,
+    subject: str = FEEDBACK_NATS_SUBJECT,
+    queue_group: str = "arimms-feedback-flywheel",
+) -> Any:
+    """Subscribe to ``incidents.feedback.submitted.v1`` on NATS using lazy import.
+
+    Returns the active NATS client so the caller controls shutdown lifecycle.
+    """
+    import nats  # type: ignore[import-not-found]
+
+    nc = await nats.connect(servers=[nats_url])
+
+    async def _on_message(msg: Any) -> None:
+        try:
+            decoded = json.loads(msg.data.decode("utf-8"))
+            outcome = consumer.handle_event(decoded)
+            logger.info(
+                "Processed feedback incident=%s label=%s indexed=%s reason=%s",
+                outcome.incident_id,
+                outcome.label,
+                outcome.indexed,
+                outcome.reason,
+            )
+        except Exception:
+            logger.exception("Failed to process feedback message on %s", subject)
+
+    await nc.subscribe(subject, queue=queue_group, cb=_on_message)
+    return nc
