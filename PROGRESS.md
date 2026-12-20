@@ -15,7 +15,12 @@
   - [x] `ar-imms-data-platform`: `src/snapshot_builder/` (horizons, PyArrow Parquet/JSONL schemas, read-only Prom/Loki/Tempo HTTP clients, immutable `build_v1`/`build_v2`, SHA-256 verified `SnapshotReader`) + `pyproject.toml` `import-linter` boundaries (`ecde239`)
   - [x] `ar-imms-data-platform`: `src/arimms_dp/` 6-block pipeline over `IncidentSnapshotV1` (T-24h macro baseline Z-score, Drain3 60s/5m + 1s `onset_at`, time-window maintenance filter, 4-edge PageRank keeping non-telemetry `Rack`/`Cooling`/`Room`) + `make test-p2` (`e9c42c5`)
   - [x] Verification gates green (`lint-imports` 4/4, `pytest` 41/41, offline L1–L4 E2E passed)
-- [ ] **Phase 3 — Qdrant Knowledge Path & `ai-runtime` Agent Orchestration**
+- [x] **Phase 3 — Qdrant Knowledge Path & `ai-runtime` Agent Orchestration**
+  - [x] `ar-imms-infra`: add Qdrant (`qdrant/qdrant:v1.13.6`) to `deploy/compose.local.yaml` (`62c8546`)
+  - [x] `ar-imms-data-platform`: Qdrant compose service + 8 industry-standard runbooks (`93a4fab`)
+  - [x] `ar-imms-data-platform`: `src/knowledge/` hybrid BM25+Dense embedder, chunker, indexer, pre-filtered retriever & abstain guard (`e8a4a79`)
+  - [x] `ar-imms-data-platform`: DIP `SnapshotProviderPort`, `snapshot_builder.server`, LangGraph <= 2-round orchestrator, Gemini 2.5 Flash provider, strict `evidence_refs` guardrail & deterministic `degraded` fallback (`52a3940`)
+  - [x] Live Docker Qdrant + Gemini 2.5 Flash E2E report (`docs/reports/e2e-phase3-qdrant-gemini.md`)
 - [ ] **Phase 4 — End-User APIs (`core-backend` Maintenance + Incident Polish + Ticket Wiring)**
 - [ ] **Phase 5 — Knowledge Flywheel, Real-Dataset Eval, Release Gate & End-User Review**
 
@@ -32,10 +37,12 @@
 | 1 | `shared-docs` | `export_v1_json_schemas` + `git status --short` | **PASS** (4 schemas exported; pre-existing `README.md`, `architecture/README.md`, `audit-data-featuring-ai-2026-12.md` preserved) |
 | 2 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v` | **PASS** (4 kept, 0 broken; 41 passed in 33.54s) |
 | 2 | `ar-imms-data-platform` | `arimms-dp synth -> run-local -> dataset -> evaluate` | **PASS** (`quality_passed=True`, `ds-synth-01`, `eval-synth-01`) |
+| 3 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v` | **PASS** (4 kept, 0 broken; 47 passed offline) |
+| 3 | Live Qdrant + Gemini 2.5 Flash | `e2e_phase3.py` (Scenarios A/B/C) | **PASS** (A=`ok` 2.69s, B=`degraded`, C=`abstain`, snapshot created) |
 
 ## Commit Ledger (No Push)
 
-- `ar-imms-data-platform`: `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`
-- `ar-imms-infra`: `09088a7`
+- `ar-imms-data-platform`: `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`, `db368c2`, `93a4fab`, `e8a4a79`, `52a3940`
+- `ar-imms-infra`: `09088a7`, `62c8546`
 - `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`)
 - `shared-docs`: `9bff370`
