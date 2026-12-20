@@ -27,8 +27,9 @@ DATA_ROOT ?= .local-data
 SYNTH_RUN_ID ?= run-synth-01
 DATASET_ID ?= ds-synth-01
 EVAL_ID ?= eval-synth-01
+COMPACT_ARGS ?= --dry-run
 
-.PHONY: help build-sink test-go test-py test-m1 py-sync lint-arch run-agent run-sink run-local-p2 e2e-local up down check clean
+.PHONY: help build-sink test-go test-py test-m1 py-sync lint-arch run-agent run-sink compact-local compact-r2 run-local-p2 e2e-local up down check clean
 
 help:
 	@echo "AR-IMMS Data Platform & AI Runtime - Available targets:"
@@ -40,6 +41,8 @@ help:
 	@echo "  make lint-arch    Enforce 4-layer import-linter boundaries"
 	@echo "  make run-agent    Start FastAPI ai-runtime locally on :8090"
 	@echo "  make run-sink     Build and run telemetry-sink locally"
+	@echo "  make compact-local Compact closed telemetry/v1 partitions on LocalFS (COMPACT_ARGS=--dry-run)"
+	@echo "  make compact-r2    Compact closed telemetry/v1 partitions on R2 (COMPACT_ARGS=--dry-run)"
 	@echo "  make e2e-local    Run offline synth + quality + dataset + evaluate"
 	@echo "  make up           Start ai-runtime + telemetry-sink via Compose"
 	@echo "  make down         Stop Compose services"
@@ -70,6 +73,12 @@ run-agent:
 
 run-sink: build-sink
 	$(SINK_BIN)
+
+compact-local:
+	uv run python -m storage.compaction --mode local --data-root $(DATA_ROOT) $(COMPACT_ARGS)
+
+compact-r2:
+	uv run python -m storage.compaction --mode r2 $(COMPACT_ARGS)
 
 run-local-p2:
 	uv run arimms-dp synth --data-root $(DATA_ROOT) --definitions definitions --schemas schemas/definitions --run-id $(SYNTH_RUN_ID)

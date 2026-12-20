@@ -145,9 +145,29 @@ ar-imms-data-platform/
 - **Partitioned R2 Paths (bucket `ar-imms`):**
   - `s3://ar-imms/telemetry/v1/metrics/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
   - `s3://ar-imms/telemetry/v1/logs/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+  - Daily compacted outputs: `compacted-<unix_ms>-<short_id>.parquet` (produced per closed UTC day `dt < today_utc` by `python -m storage.compaction`).
 - **Contract Guarantees:**
   - **Strict Producer (`telemetry-sink`):** Rejects records missing `node_id` or valid `event_time_utc` to `DP_DLQ` (`dp.dlq.telemetry`) per resource (never drops valid sibling nodes in a batch). Preserves explicit `NULL`, separates `event_time_utc` from `ingested_time_utc` (`TIMESTAMP(MICROS, UTC)`), stores dynamic OTel labels in `MAP<STRING, STRING>`, and normalizes log `severity` to `DEBUG|INFO|WARN|ERROR|FATAL`.
   - **Tolerant Consumer (`DuckDBReadOnlyClient`):** Always reads with `read_parquet(..., union_by_name = true)` and explicit column projection (never `SELECT *`), enabling zero-downtime additive column evolution.
+
+### Daily Compaction & Recommended R2 Lifecycle Rules
+Keep `telemetry-sink` flushing small/safe in-memory batches (`10m` / `300k rows`), then compact closed UTC days (`dt < today_utc`) into a single sorted Zstd Parquet file per `(signal, dt)` to cut storage overhead and speed up DuckDB baseline scans:
+
+```sh
+# Dry-run on R2 (requires R2_* or TELEMETRY_R2_* env vars)
+make compact-r2
+
+# Execute compaction on closed UTC days (verifies row counts & remote size before deleting old parts)
+make compact-r2 COMPACT_ARGS=""
+
+# LocalFS compaction
+make compact-local COMPACT_ARGS=""
+```
+
+Recommended Cloudflare R2 Lifecycle rules (configure on the bucket dashboard):
+- `telemetry/v1/logs/` -> expire after **14–30 days** (logs carry text bodies and dominate raw storage).
+- `telemetry/v1/metrics/` -> expire after **30–60 days** (supports multi-week baseline seasonality).
+- `datasets/` & `golden/` -> **no TTL** (retain verified incident slices & evaluation sets indefinitely).
 
 ### Offline Evaluation Layers (L1–L4)
 - **L1 Normalized (`normalized/`):** Long-format Zstd Parquet tables with `LeakageDenylist` applied.
@@ -172,6 +192,7 @@ See [docs/DATA-CONTRACTS.md](docs/DATA-CONTRACTS.md) and [docs/adr/0003-cgo-free
 ```sh
 make help
 make test-m1     # M1 check: Go ingestion tests + 4-layer import-linter + DuckDB contract/evolution/latency tests
+make compact-r2  # Dry-run daily DuckDB compaction on closed telemetry/v1 R2 partitions
 make build-sink  # Build CGO-free Go binary to bin/telemetry-sink
 make lint-arch   # Enforce 4-layer Python import-linter contracts
 make test-py     # Run full Python pytest suite

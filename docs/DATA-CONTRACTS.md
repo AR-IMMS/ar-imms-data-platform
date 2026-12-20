@@ -99,6 +99,12 @@ Schemas live in `schemas/tables/*.json`. Schema evolution is **additive-only**, 
 - **Path Prefix & Partitioning (Clean Versioning):**
   - `telemetry/v1/metrics/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
   - `telemetry/v1/logs/dt=YYYY-MM-DD/part-<unix_ms>-<short_id>.parquet`
+  - Compacted daily files: `telemetry/v1/{metrics,logs}/dt=YYYY-MM-DD/compacted-<unix_ms>-<short_id>.parquet`
+- **Daily Compaction (`src/storage/compaction.py`):**
+  - Operates only on closed UTC partitions (`dt < today_utc`, unless `--allow-today` is explicitly passed) and snapshots exact input object keys so concurrent `part-*.parquet` writes are never touched.
+  - Sorts rows by `(node_id, metric_name, event_time_utc)` for `metrics` and `(node_id, event_time_utc)` for `logs`, writes Zstd Parquet with `ROW_GROUP_SIZE 100000` using `union_by_name = true` (preserving additive schema evolution).
+  - Enforces strict safety order: verify `output_rows == input_rows` locally -> upload `compacted-*.parquet` -> verify remote `HEAD Content-Length` matches local byte size -> delete ONLY the snapshotted source `input_files`.
+  - Recommended R2 Lifecycle policy: expire `telemetry/v1/logs/` after **14–30 days**, `telemetry/v1/metrics/` after **30–60 days**, and keep `datasets/` / `golden/` with **no TTL**.
 - **Strict Producer (`ingestion/normalize/`):**
   - Requires non-empty `ar_imms.node_id` (`node_id`) and positive `timeUnixNano` (`event_time_utc`). Invalid payloads are rejected to `dp.dlq.telemetry` (`consumer.ErrPermanent`).
   - Separates `event_time_utc` from `ingested_time_utc` (`TIMESTAMP(MICROS, UTC)`).
