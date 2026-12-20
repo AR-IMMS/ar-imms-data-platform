@@ -25,7 +25,7 @@ class TopologyPageRankRanker(BaseRCARanker):
 
     name = "topology_pagerank"
 
-    def __init__(self, damping: float = 0.85, max_iter: int = 200, tol: float = 1e-9) -> None:
+    def __init__(self, damping: float = 0.65, max_iter: int = 200, tol: float = 1e-9) -> None:
         self.damping = damping
         self.max_iter = max_iter
         self.tol = tol
@@ -55,6 +55,21 @@ class TopologyPageRankRanker(BaseRCARanker):
         idx = {eid: i for i, eid in enumerate(nodes)}
         adj = np.zeros((n, n), dtype=np.float64)
 
+        # Count anomalous children per container parent so single-host faults do not
+        # artificially promote an uninstrumented Rack/Room above the actual faulty node.
+        anomalous_children_by_parent: dict[str, int] = {}
+        active_nodes = {k for k, v in raw_scores.items() if v > 0}
+        # Include direct hosts of anomalous workloads via runs_on edges.
+        anomalous_hosts = set(active_nodes)
+        for ed in topology_edges:
+            if str(ed.get("kind") or "") == "runs_on" and str(ed["src_entity_id"]) in active_nodes:
+                anomalous_hosts.add(str(ed["dst_entity_id"]))
+        for ed in topology_edges:
+            if str(ed.get("kind") or "") == "contains":
+                src, dst = str(ed["src_entity_id"]), str(ed["dst_entity_id"])
+                if dst in anomalous_hosts:
+                    anomalous_children_by_parent[src] = anomalous_children_by_parent.get(src, 0) + 1
+
         for ed in topology_edges:
             kind = str(ed.get("kind", "calls"))
             if kind == "powered_by":
@@ -66,17 +81,26 @@ class TopologyPageRankRanker(BaseRCARanker):
             if kind in {"calls", "depends_on"}:
                 adj[i, j] += wt
             elif kind == "runs_on":
-                adj[i, j] += wt
-                adj[j, i] += 0.35 * wt
+                # Keep workload faults anchored on the workload when its host is healthy.
+                run_w = 0.75 * wt if dst in active_nodes else 0.35 * wt
+                adj[i, j] += run_w
+                adj[j, i] += 0.25 * wt
             elif kind == "cooled_by":
                 adj[i, j] += wt
                 adj[j, i] += 0.2 * wt
             elif kind == "contains":
-                # Child symptom propagates UP toward shared Rack/Room parent.
-                adj[j, i] += wt
-                adj[i, j] += 0.15 * wt
+                # Escalate UP to a shared Rack/Room parent strongly only when 2+ children fail.
+                shared_count = anomalous_children_by_parent.get(src, 0)
+                up_scale = 1.0 if shared_count >= 2 else 0.15
+                adj[j, i] += up_scale * wt
+                adj[i, j] += 0.1 * wt
             else:
                 adj[i, j] += wt
+
+        # Mild self-retention prevents isolated anomalous nodes from losing all mass to neighbors.
+        for eid in active_nodes:
+            i = idx[eid]
+            adj[i, i] += 0.5
 
         # Bridge service:<name> <-> container:<host>:<name> for legacy L1/L2 offline graphs.
         for eid in nodes:
