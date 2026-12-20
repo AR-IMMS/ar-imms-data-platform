@@ -1,7 +1,8 @@
-"""SnapshotProvider protocol and LocalFS/LGTM implementation isolating storage from ai_runtime."""
+"""SnapshotProvider protocol and LocalFS/R2/MinIO + LGTM implementation."""
 
 from __future__ import annotations
 
+import os
 from typing import Protocol
 
 from contracts.v1 import EvidenceRequestV1, IncidentSnapshotV1, InvestigationRequestV1
@@ -12,7 +13,7 @@ from snapshot_builder.clients import (
     TempoReadOnlyClient,
 )
 from snapshot_builder.reader import SnapshotData, SnapshotReader
-from storage.store import LocalFSStore, Store
+from storage.store import LocalFSStore, R2Config, R2Store, Store
 
 
 class SnapshotProvider(Protocol):
@@ -52,7 +53,7 @@ class StoreBackedSnapshotProvider:
 
     def build_v1(self, req: InvestigationRequestV1) -> tuple[IncidentSnapshotV1, SnapshotData]:
         """Freeze Round-1 snapshot and load verified Parquet/JSONL payloads."""
-        snap, manifest_path = self.builder.build_v1(req)
+        _snap, manifest_path = self.builder.build_v1(req)
         loaded = self.reader.load_manifest(manifest_path)
         return loaded, self.reader.load_data(loaded)
 
@@ -62,7 +63,7 @@ class StoreBackedSnapshotProvider:
         evidence_req: EvidenceRequestV1,
     ) -> tuple[IncidentSnapshotV1, SnapshotData]:
         """Freeze Round-2 expanded snapshot and load verified payloads."""
-        snap, manifest_path = self.builder.build_v2(base_snapshot, evidence_req)
+        _snap, manifest_path = self.builder.build_v2(base_snapshot, evidence_req)
         loaded = self.reader.load_manifest(manifest_path)
         return loaded, self.reader.load_data(loaded)
 
@@ -80,4 +81,36 @@ def default_local_snapshot_provider(
         prometheus_url=prometheus_url,
         loki_url=loki_url,
         tempo_url=tempo_url,
+    )
+
+
+def default_snapshot_provider_from_env() -> StoreBackedSnapshotProvider:
+    """Select MinIO/R2 ``R2Store`` when configured via env, else fall back to ``LocalFSStore``."""
+    mode = os.environ.get("SNAPSHOT_STORE_MODE", "").strip().lower()
+    endpoint = os.environ.get("R2_ENDPOINT", "").strip()
+    bucket = os.environ.get("R2_BUCKET", "").strip()
+    prom = os.environ.get("PROMETHEUS_URL") or None
+    loki = os.environ.get("LOKI_URL") or None
+    tempo = os.environ.get("TEMPO_URL") or None
+
+    if mode in {"r2", "s3"} or (endpoint and bucket):
+        cfg = R2Config(
+            endpoint=endpoint,
+            bucket=bucket,
+            access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
+            secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
+            prefix=os.environ.get("R2_PREFIX", "").strip(),
+        )
+        return StoreBackedSnapshotProvider(
+            R2Store(cfg),
+            prometheus_url=prom,
+            loki_url=loki,
+            tempo_url=tempo,
+        )
+
+    return default_local_snapshot_provider(
+        os.environ.get("DP_DATA_ROOT", ".local-data"),
+        prometheus_url=prom,
+        loki_url=loki,
+        tempo_url=tempo,
     )

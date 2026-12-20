@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from contracts.common.base import VersionedModel
 from contracts.common.evidence import EvidenceRef
@@ -19,6 +19,15 @@ class InvestigationRequestV1(VersionedModel):
         description="Specific Restate investigation run identifier for idempotent callbacks.",
     )
     asset_ref: str | None = Field(default=None, description="Primary root asset_ref if linked.")
+    root_asset_ref: str | None = Field(
+        default=None,
+        description="Alias sent by core-backend InvestigationContextPayload.",
+    )
+    asset_refs: list[str] = Field(default_factory=list)
+    blast_radius_asset_refs: list[str] = Field(default_factory=list)
+    graph_version: str | None = Field(default=None)
+    status: str | None = Field(default=None)
+    window: dict[str, Any] | None = Field(default=None)
     severity: str = Field(default="warning", description="Current incident severity.")
     triggered_at: str | None = Field(default=None, description="ISO-8601 trigger timestamp.")
     lookback_minutes: int = Field(
@@ -44,6 +53,15 @@ class InvestigationRequestV1(VersionedModel):
         default=None,
         description="Optional core-backend callback URL for async brief delivery.",
     )
+
+    @model_validator(mode="after")
+    def sync_root_asset_ref(self) -> InvestigationRequestV1:
+        """Keep ``asset_ref`` populated when callers send core-backend's ``root_asset_ref``."""
+        if self.asset_ref is None and self.root_asset_ref:
+            self.asset_ref = self.root_asset_ref
+        elif self.root_asset_ref is None and self.asset_ref:
+            self.root_asset_ref = self.asset_ref
+        return self
 
 
 class AnomalyFindingV1(VersionedModel):
