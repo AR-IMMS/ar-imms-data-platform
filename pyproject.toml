@@ -50,6 +50,7 @@ arimms-dp = "eval.cli:main"
 packages = [
     "src/contracts",
     "src/storage",
+    "src/snapshot_builder",
     "src/arimms_dp",
     "src/knowledge",
     "src/ai_runtime",
@@ -65,6 +66,7 @@ asyncio_default_fixture_loop_scope = "function"
 root_packages = [
     "contracts",
     "storage",
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -77,6 +79,7 @@ type = "forbidden"
 source_modules = ["contracts"]
 forbidden_modules = [
     "storage",
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -84,10 +87,11 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Storage isolation: storage must never import engine, knowledge, ai_runtime, or eval"
+name = "Storage isolation: storage must never import engine, snapshot_builder, knowledge, ai_runtime, or eval"
 type = "forbidden"
 source_modules = ["storage"]
 forbidden_modules = [
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -95,9 +99,10 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Anti-leakage: engine, ai_runtime, and knowledge must never import eval or gt_reader"
+name = "Anti-leakage: snapshot_builder, engine, ai_runtime, and knowledge must never import eval or gt_reader"
 type = "forbidden"
 source_modules = [
+    "snapshot_builder",
     "arimms_dp",
     "ai_runtime",
     "knowledge",
