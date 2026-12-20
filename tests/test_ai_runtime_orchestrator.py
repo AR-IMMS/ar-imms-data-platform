@@ -1,0 +1,193 @@
+"""Offline tests for the LangGraph <= 2-round ai-runtime orchestrator and guardrails."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from qdrant_client import QdrantClient
+
+from ai_runtime.llm import NoopLLMProvider
+from ai_runtime.orchestrator import MAX_ROUNDS, run_investigation
+from contracts.common import EvidenceRef
+from contracts.v1 import (
+    AssetGraphNodeV1,
+    EvidenceBundleV1,
+    HorizonWindowV1,
+    InvestigationRequestV1,
+    KnowledgeAnswerV1,
+)
+from knowledge.indexer import KnowledgeIndexer
+from knowledge.retriever import KnowledgeRetriever
+from snapshot_builder.builder import SnapshotBuilder
+from snapshot_builder.clients import LogEntryRow, MetricPointRow
+from snapshot_builder.provider import StoreBackedSnapshotProvider
+from storage.store import LocalFSStore
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_T0_MS = int(datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+class _StubLLM:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls = 0
+
+    def synthesize(
+        self,
+        req: InvestigationRequestV1,
+        evidence: EvidenceBundleV1,
+        knowledge: KnowledgeAnswerV1,
+    ) -> dict[str, Any]:
+        self.calls += 1
+        if self.fail:
+            raise TimeoutError("simulated LLM timeout")
+        top = evidence.rca_hypotheses[0]["root_asset_ref"] if evidence.rca_hypotheses else "unknown"
+        return {
+            "summary": f"Synthesized root cause {top} for {req.incident_id}.",
+            "checklist": knowledge.action_checklist[:2],
+            "worklog_draft": f"Investigated {top}.",
+            "evidence_query_refs": [
+                *(f.evidence.query_ref for f in evidence.findings[:1] if f.evidence),
+                "http://hallucinated.example/fake",
+            ],
+        }
+
+
+def _in_memory_retriever() -> KnowledgeRetriever:
+    client = QdrantClient(":memory:")
+    indexer = KnowledgeIndexer(client=client)
+    indexer.index_runbooks_dir(REPO_ROOT / "definitions" / "runbooks", collection="runbooks")
+    return KnowledgeRetriever(client=client)
+
+
+def _cooling_provider(tmp_path: Path) -> StoreBackedSnapshotProvider:
+    class _Metrics:
+        def fetch_metrics(
+            self, nodes: list[AssetGraphNodeV1], window: HorizonWindowV1
+        ) -> tuple[list[MetricPointRow], list[EvidenceRef]]:
+            is_macro = window.end_ms < _T0_MS - 3600_000
+            rows = [
+                MetricPointRow(
+                    ts_ms=window.start_ms + i * 15_000,
+                    asset_ref="asset:srv-01",
+                    node_id="node-01",
+                    metric_name="host.thermal.max_temp_c",
+                    value=52.0 + (i % 2) * 0.4 if is_macro else 90.0,
+                )
+                for i in range(10)
+            ]
+            return rows, [EvidenceRef(source="prometheus", query_ref="thermal_q")]
+
+    class _Logs:
+        def fetch_logs(
+            self, nodes: list[AssetGraphNodeV1], window: HorizonWindowV1
+        ) -> tuple[list[LogEntryRow], list[EvidenceRef]]:
+            _ = nodes
+            return (
+                [
+                    LogEntryRow(
+                        ts_ms=window.start_ms + i * 4000,
+                        asset_ref="asset:srv-01",
+                        node_id="node-01",
+                        service="kernel",
+                        severity="ERROR",
+                        body=f"thermal rack crac overheating fan rpm spike {i}",
+                    )
+                    for i in range(4)
+                ],
+                [EvidenceRef(source="loki", query_ref='{severity="error"}')],
+            )
+
+    builder = SnapshotBuilder(
+        LocalFSStore(tmp_path),
+        metrics_client=_Metrics(),
+        logs_client=_Logs(),
+    )
+    return StoreBackedSnapshotProvider(LocalFSStore(tmp_path), builder=builder)
+
+
+def _cooling_request() -> InvestigationRequestV1:
+    return InvestigationRequestV1(
+        incident_id="inc-orch-cool",
+        title="Rack overheating thermal fan rpm CRAC degradation",
+        alerts=[{"starts_at": "2026-12-20T10:02:00Z"}],
+        assets=[
+            {"asset_ref": "asset:srv-01", "type_code": "SERVER", "name": "Srv1", "telemetry": {"node_id": "node-01"}},
+            {"asset_ref": "rack:r1", "kind": "rack", "name": "Rack R1"},
+            {"asset_ref": "asset:crac-01", "type_code": "COOLING", "name": "CRAC 01"},
+        ],
+        edges=[
+            {"edge_id": "e1", "src_asset_ref": "rack:r1", "dst_asset_ref": "asset:srv-01", "kind": "contains"},
+            {"edge_id": "e2", "src_asset_ref": "rack:r1", "dst_asset_ref": "asset:crac-01", "kind": "cooled_by"},
+        ],
+    )
+
+
+def test_orchestrator_happy_path_strips_hallucinated_refs(tmp_path: Path) -> None:
+    brief = run_investigation(
+        _cooling_request(),
+        snapshot_provider=_cooling_provider(tmp_path),
+        retriever=_in_memory_retriever(),
+        llm=_StubLLM(),
+        release_id="rel-test-1",
+    )
+    assert brief.status == "ok"
+    assert brief.release_id == "rel-test-1"
+    assert brief.snapshot_id == "snap-inc-orch-cool-v1"
+    assert len(brief.hypotheses) >= 1
+    assert len(brief.checklist) >= 1
+    # Hallucinated URL from LLM must never pass guardrail validation.
+    assert all("hallucinated.example" not in r.query_ref for r in brief.evidence_refs)
+    assert any("manifest.json" in r.query_ref for r in brief.evidence_refs)
+
+
+def test_orchestrator_degrades_cleanly_on_llm_timeout(tmp_path: Path) -> None:
+    brief = run_investigation(
+        _cooling_request(),
+        snapshot_provider=_cooling_provider(tmp_path),
+        retriever=_in_memory_retriever(),
+        llm=_StubLLM(fail=True),
+    )
+    assert brief.status == "degraded"
+    assert "Deterministic analysis" in brief.summary
+    assert len(brief.hypotheses) >= 1
+    assert len(brief.timeline) >= 1
+    assert len(brief.evidence_refs) >= 1
+
+
+def test_orchestrator_round2_expansion_is_hard_capped_at_two(tmp_path: Path) -> None:
+    class _CountingProvider:
+        def __init__(self) -> None:
+            self.v1_calls = 0
+            self.v2_calls = 0
+            self._inner = StoreBackedSnapshotProvider(LocalFSStore(tmp_path))
+
+        def build_v1(self, req: InvestigationRequestV1):
+            self.v1_calls += 1
+            return self._inner.build_v1(req)
+
+        def build_v2(self, base, ev_req):
+            assert ev_req.round == MAX_ROUNDS
+            assert ev_req.requested_horizon == "6h"
+            self.v2_calls += 1
+            return self._inner.build_v2(base, ev_req)
+
+    counter = _CountingProvider()
+    req = InvestigationRequestV1(
+        incident_id="inc-orch-empty",
+        title="quantum flux capacitor hyperspace drift",
+        alerts=[{"starts_at": "2026-12-20T10:02:00Z"}],
+        assets=[{"asset_ref": "workload:mystery", "kind": "workload", "name": "mystery"}],
+    )
+    brief = run_investigation(
+        req,
+        snapshot_provider=counter,
+        retriever=_in_memory_retriever(),
+        llm=NoopLLMProvider(),
+    )
+    assert counter.v1_calls == 1
+    assert counter.v2_calls == 1
+    assert brief.snapshot_id == "snap-inc-orch-empty-v2"
+    assert brief.status == "abstain"

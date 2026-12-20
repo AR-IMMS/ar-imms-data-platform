@@ -50,7 +50,7 @@ class KnowledgeRetriever:
         client: QdrantClient | None = None,
         embedder: HybridEmbedder | None = None,
         min_score: float = 0.20,
-        min_lexical_overlap: float = 0.15,
+        min_lexical_overlap: float = 0.30,
     ) -> None:
         self.qdrant_url = qdrant_url
         self._client = client

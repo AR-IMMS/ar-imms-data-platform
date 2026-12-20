@@ -29,7 +29,7 @@ DATASET_ID ?= ds-synth-01
 EVAL_ID ?= eval-synth-01
 COMPACT_ARGS ?= --dry-run
 
-.PHONY: help build-sink test-go test-py test-m1 test-p2 test-contracts export-schemas py-sync lint-arch run-agent run-sink compact-local compact-r2 run-local-p2 e2e-local up down check clean
+.PHONY: help build-sink test-go test-py test-m1 test-p2 test-p3 test-contracts export-schemas index-runbooks up-qdrant py-sync lint-arch run-agent run-sink compact-local compact-r2 run-local-p2 e2e-local up down check clean
 
 help:
 	@echo "AR-IMMS Data Platform & AI Runtime - Available targets:"
@@ -40,6 +40,9 @@ help:
 	@echo "  make test-m1      Run M1 Go + DuckDB contract + lint-arch tests"
 	@echo "  make test-contracts Run versioned contracts/v1 invariant tests"
 	@echo "  make test-p2      Run SnapshotBuilder and arimms_dp snapshot pipeline tests"
+	@echo "  make test-p3      Run Qdrant hybrid RAG and LangGraph orchestrator tests"
+	@echo "  make index-runbooks Index definitions/runbooks into Qdrant (QDRANT_URL=http://127.0.0.1:6333)"
+	@echo "  make up-qdrant    Start local Qdrant vector store via Compose"
 	@echo "  make export-schemas Export v1 JSON Schemas (SCHEMA_OUT_DIR=../shared-docs/contracts/internal/ai-sre/v1)"
 	@echo "  make lint-arch    Enforce 4-layer import-linter boundaries"
 	@echo "  make run-agent    Start FastAPI ai-runtime locally on :8090"
@@ -79,11 +82,22 @@ test-contracts:
 test-p2: lint-arch
 	uv run pytest tests/test_snapshot_builder.py tests/test_arimms_dp_snapshot_pipeline.py -v
 
+QDRANT_URL ?= http://127.0.0.1:6333
+
+test-p3: lint-arch
+	uv run pytest tests/test_knowledge_qdrant.py tests/test_ai_runtime_orchestrator.py -v
+
+index-runbooks:
+	uv run python -c "from pathlib import Path; from knowledge.indexer import KnowledgeIndexer; s = KnowledgeIndexer(qdrant_url='$(QDRANT_URL)').index_runbooks_dir(Path('definitions/runbooks')); print(s)"
+
+up-qdrant:
+	docker compose -f compose.yaml up -d qdrant
+
 export-schemas:
 	uv run python -c "from pathlib import Path; from contracts.compat import export_v1_json_schemas; print('\n'.join(str(p) for p in export_v1_json_schemas(Path('$(SCHEMA_OUT_DIR)'))))"
 
 run-agent:
-	uv run uvicorn ai_runtime.app:app --host 0.0.0.0 --port 8090
+	uv run uvicorn snapshot_builder.server:app --host 0.0.0.0 --port 8090
 
 run-sink: build-sink
 	$(SINK_BIN)

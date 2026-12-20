@@ -3,25 +3,15 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
 from typing import Any
 
 from contracts.compat import parse_versioned
-from contracts.v1 import IncidentSnapshotV1
+from contracts.v1 import IncidentSnapshotV1, SnapshotDataV1
 from snapshot_builder.builder import compute_manifest_sha256
 from snapshot_builder.schemas import decode_parquet_bytes
 from storage.store import Store
 
-
-@dataclass(frozen=True)
-class SnapshotData:
-    """In-memory telemetry payloads loaded from an IncidentSnapshotV1's artifact URIs."""
-
-    metrics_meso: list[dict[str, Any]] = field(default_factory=list)
-    metrics_macro_baseline: list[dict[str, Any]] = field(default_factory=list)
-    logs_micro: list[dict[str, Any]] = field(default_factory=list)
-    traces_micro: list[dict[str, Any]] = field(default_factory=list)
-    change_events_meso: list[dict[str, Any]] = field(default_factory=list)
+SnapshotData = SnapshotDataV1
 
 
 class SnapshotReader:
@@ -43,7 +33,7 @@ class SnapshotReader:
         assert isinstance(parsed, IncidentSnapshotV1)
         return parsed
 
-    def load_data(self, snapshot: IncidentSnapshotV1) -> SnapshotData:
+    def load_data(self, snapshot: IncidentSnapshotV1) -> SnapshotDataV1:
         """Load all referenced Parquet and JSONL artifacts via PyArrow/stdlib."""
         art = snapshot.artifacts
         metrics_meso = (
@@ -71,7 +61,7 @@ class SnapshotReader:
             text = self.store.read_bytes(art.change_events_meso_uri).decode("utf-8")
             change_events = [json.loads(line) for line in text.splitlines() if line.strip()]
 
-        return SnapshotData(
+        return SnapshotDataV1(
             metrics_meso=metrics_meso,
             metrics_macro_baseline=metrics_macro,
             logs_micro=logs_micro,

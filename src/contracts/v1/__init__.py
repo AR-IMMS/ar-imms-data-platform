@@ -10,6 +10,7 @@ from contracts.v1.investigation import (
 )
 from contracts.v1.knowledge import IncidentCaseV1, RunbookChunkV1
 from contracts.v1.manifest import GoldenCaseGroundTruthV1, ReleaseManifestV1
+from contracts.v1.ports import SnapshotDataV1, SnapshotProviderPort
 from contracts.v1.snapshot import (
     ActiveEdgeKind,
     AssetGraphEdgeV1,
@@ -46,7 +47,9 @@ __all__ = [
     "RequestedHorizon",
     "RunbookChunkV1",
     "SnapshotArtifactURIsV1",
+    "SnapshotDataV1",
     "SnapshotHorizonsV1",
     "SnapshotNodeKind",
+    "SnapshotProviderPort",
     "SnapshotSignalSource",
 ]
