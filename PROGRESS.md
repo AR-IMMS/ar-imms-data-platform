@@ -11,7 +11,10 @@
   - [x] `core-backend`: merge `feat/alert-incident-hotpath-hardening` -> `dev` (`9741933`), add `node_id` hint, 4-edge AI subgraph filter (no PDU/`powered_by`), 120s Restate timeout (`94e382c`)
   - [x] `shared-docs`: sync `origin/main` (`f0b695f`), export v1 JSON schemas, align ADR-0002 & monitoring OpenAPI (`9bff370`)
   - [x] Verification gates green across all repos
-- [ ] **Phase 2 — Snapshot Builder & Shared `arimms_dp` Engine**
+- [x] **Phase 2 — Snapshot Builder & Shared `arimms_dp` Engine**
+  - [x] `ar-imms-data-platform`: `src/snapshot_builder/` (horizons, PyArrow Parquet/JSONL schemas, read-only Prom/Loki/Tempo HTTP clients, immutable `build_v1`/`build_v2`, SHA-256 verified `SnapshotReader`) + `pyproject.toml` `import-linter` boundaries (`ecde239`)
+  - [x] `ar-imms-data-platform`: `src/arimms_dp/` 6-block pipeline over `IncidentSnapshotV1` (T-24h macro baseline Z-score, Drain3 60s/5m + 1s `onset_at`, time-window maintenance filter, 4-edge PageRank keeping non-telemetry `Rack`/`Cooling`/`Room`) + `make test-p2` (`e9c42c5`)
+  - [x] Verification gates green (`lint-imports` 4/4, `pytest` 41/41, offline L1–L4 E2E passed)
 - [ ] **Phase 3 — Qdrant Knowledge Path & `ai-runtime` Agent Orchestration**
 - [ ] **Phase 4 — End-User APIs (`core-backend` Maintenance + Incident Polish + Ticket Wiring)**
 - [ ] **Phase 5 — Knowledge Flywheel, Real-Dataset Eval, Release Gate & End-User Review**
@@ -27,10 +30,12 @@
 | 1 | `core-backend` | `pnpm exec jest --runInBand --testPathIgnorePatterns='\.worktrees' && pnpm build` | **PASS** (173 suites / 1,033 tests passed; `nest build` ok). Note: 12 unrelated failures existed only inside pre-existing `.worktrees/fleet-bootstrap-installer/`. |
 | 1 | `ar-imms-infra` | `yaml.safe_load` + `git status --short` | **PASS** (pre-existing local/staged edits untouched) |
 | 1 | `shared-docs` | `export_v1_json_schemas` + `git status --short` | **PASS** (4 schemas exported; pre-existing `README.md`, `architecture/README.md`, `audit-data-featuring-ai-2026-12.md` preserved) |
+| 2 | `ar-imms-data-platform` | `uv run lint-imports && uv run pytest -v` | **PASS** (4 kept, 0 broken; 41 passed in 33.54s) |
+| 2 | `ar-imms-data-platform` | `arimms-dp synth -> run-local -> dataset -> evaluate` | **PASS** (`quality_passed=True`, `ds-synth-01`, `eval-synth-01`) |
 
 ## Commit Ledger (No Push)
 
-- `ar-imms-data-platform`: `89e74f0`, `a214a52`
+- `ar-imms-data-platform`: `89e74f0`, `a214a52`, `97c7547`, `ecde239`, `e9c42c5`
 - `ar-imms-infra`: `09088a7`
 - `core-backend` (`dev`): `94e382c` (on top of ff-merged `9741933`)
 - `shared-docs`: `9bff370`
