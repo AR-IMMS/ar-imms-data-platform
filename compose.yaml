@@ -35,7 +35,7 @@ services:
     mem_limit: 128m
 
   qdrant:
-    image: qdrant/qdrant:v1.13.6
+    image: qdrant/qdrant:v1.16.3
     container_name: ar-imms-qdrant
     ports:
       - "127.0.0.1:${QDRANT_PORT:-6333}:6333"

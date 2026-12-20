@@ -74,6 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     p_es.add_argument("--report-out", default="eval-snapshots-report.json")
     p_es.add_argument("--release-id", default="rel-local-eval")
     p_es.add_argument("--mlflow-uri", default="")
+    p_es.add_argument("--rcaeval-dir", default="")
+    p_es.add_argument("--smd-dir", default="")
+    p_es.add_argument("--loghub-file", default="")
+    p_es.add_argument("--parquet-prefix", default="telemetry/v1")
 
     p_pr = sub.add_parser("promote", help="Promote an immutable ReleaseManifestV1 to shadow/canary/production")
     _add_common_flags(p_pr)
@@ -100,11 +104,14 @@ def main(argv: list[str] | None = None) -> int:
             from eval.harness.snapshot_eval import evaluate_golden_snapshots
 
             enrichment = Path("configs/topology_enrichment.yaml")
+            rcaeval_dir = Path(args.rcaeval_dir) if args.rcaeval_dir else None
+            smd_dir = Path(args.smd_dir) if args.smd_dir else None
+            loghub_file = Path(args.loghub_file) if args.loghub_file else None
             cases = [
-                *load_rcaeval_subset(store, enrichment_path=enrichment),
-                *load_smd_subset(store, enrichment_path=enrichment),
-                *load_loghub_subset(store, enrichment_path=enrichment),
-                *load_live_r2_normal_snapshot(store, enrichment_path=enrichment),
+                *load_rcaeval_subset(store, root_dir=rcaeval_dir, enrichment_path=enrichment),
+                *load_smd_subset(store, root_dir=smd_dir, enrichment_path=enrichment),
+                *load_loghub_subset(store, log_file=loghub_file, enrichment_path=enrichment),
+                *load_live_r2_normal_snapshot(store, parquet_prefix=args.parquet_prefix, enrichment_path=enrichment),
             ]
             report = evaluate_golden_snapshots(store, cases, release_id=args.release_id)
             out_path = Path(args.data_root) / args.report_out
