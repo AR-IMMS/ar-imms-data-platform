@@ -21,7 +21,12 @@
   - [x] `ar-imms-data-platform`: `src/knowledge/` hybrid BM25+Dense embedder, chunker, indexer, pre-filtered retriever & abstain guard (`e8a4a79`)
   - [x] `ar-imms-data-platform`: DIP `SnapshotProviderPort`, `snapshot_builder.server`, LangGraph <= 2-round orchestrator, Gemini 2.5 Flash provider, strict `evidence_refs` guardrail & deterministic `degraded` fallback (`52a3940`)
   - [x] Live Docker Qdrant + Gemini 2.5 Flash E2E report (`docs/reports/e2e-phase3-qdrant-gemini.md`)
-- [ ] **Phase 4 — End-User APIs (`core-backend` Maintenance + Incident Polish + Ticket Wiring)**
+- [x] **Phase 4 — End-User APIs (`core-backend` Maintenance + Incident Polish + Ticket Wiring)**
+  - [x] `core-backend` (`dev`): Incident API polish — proactive resolve from `OPEN|INVESTIGATING|REMEDIATING|VERIFYING`, `POST :incident_id/investigate` (`202`), `POST :incident_id/feedback` (`201`, emits `incidents.feedback.submitted` v1 aligned with `OperatorFeedbackV1`), `INCIDENT_TICKET_LINKS_PORT`, exposed detail fields, field-level Zod errors (`f07f169`)
+  - [x] `core-backend` (`dev`): New `src/modules/maintenance/` module split into 4 dependency-ordered commits — v1 contracts & state machine (`e79b2e2`), use cases & opt-in asset lock semantics (`258e46a`), Mongo store/adapter/migration (`d9fc653`), REST controller/schemas/module (`3a4f50d`)
+  - [x] `core-backend` (`dev`): Wire `MaintenanceModule`, `MAINTENANCE_MONGO_MIGRATIONS`, `TICKET_WORKFLOW_LINKS_PORT`, and `api/v1/maintenance.yaml` (`9bc06bc`)
+  - [x] `shared-docs`: Add `maintenance-v1.openapi.yaml` and align `monitoring-incident-v1.openapi.yaml` (`580c642`)
+  - [x] Verification gates green (`yaml.safe_load`, `tsc`, `eslint`, architecture 0 new violations, `prettier`, Jest 189/189 suites / 1,085 tests, `nest build`)
 - [ ] **Phase 5 — Knowledge Flywheel, Real-Dataset Eval, Release Gate & End-User Review**
 
 ## Verification Log
