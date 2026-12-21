@@ -17,7 +17,7 @@ from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
 
 SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
-    "version": "v1.4",
+    "version": "v1.5",
     "baseline": "macro_t_minus_24h_median_mad_iqr_std_tail",
     "fallback_baseline": "meso_first_25pct",
     "z_threshold": 3.5,
@@ -25,6 +25,7 @@ SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
     "tail_aware_min_samples": 30,
     "tail_quantile_divisor": 2.576,
     "log_baseline_burst_multiplier": 2.0,
+    "trace_self_time_z_threshold": 3.5,
     "transforms": [
         {
             "op": "robust_zscore",

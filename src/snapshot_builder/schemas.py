@@ -39,6 +39,9 @@ TRACES_SNAPSHOT_SCHEMA = pa.schema([
     ("duration_ms", pa.float64()),
     ("status_code", pa.string()),
     ("http_status", pa.int32()),
+    ("span_id", pa.string()),
+    ("parent_span_id", pa.string()),
+    ("self_duration_ms", pa.float64()),
 ])
 
 

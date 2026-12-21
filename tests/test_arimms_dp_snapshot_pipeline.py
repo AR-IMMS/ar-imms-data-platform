@@ -372,3 +372,87 @@ def test_log_scorer_suppresses_chronic_steady_state_warnings_and_catches_new_bur
     assert findings[0].asset_ref == "workload:svc-b"
     assert findings[0].baseline == 0.0
     assert findings[0].observed == 8.0
+
+
+def test_trace_scorer_self_time_attributes_delay_to_callee_not_caller() -> None:
+    from arimms_dp.traces_events.snapshot_scorer import score_snapshot_traces_and_events
+    from contracts.v1 import (
+        AssetGraphEdgeV1,
+        AssetGraphSnapshotV1,
+        IncidentSnapshotV1,
+        SnapshotArtifactURIsV1,
+        SnapshotHorizonsV1,
+    )
+
+    traces: list[dict[str, object]] = []
+    # 12 pre-fault traces (first 3 min) + 12 post-fault traces (last 3 min).
+    # Caller self-time stays 10ms throughout; callee injects +300ms delay after inject.
+    for i in range(24):
+        ts = _T0_MS + i * 15_000
+        callee_ms = 10.0 + (i % 3) if i < 12 else 300.0
+        caller_self = 10.0 + (i % 2)
+        tid = f"tr-{i:03d}"
+        traces.append(
+            {
+                "trace_id": tid,
+                "span_id": f"sp-parent-{i}",
+                "parent_span_id": "",
+                "asset_ref": "workload:frontend",
+                "service": "frontend",
+                "start_ts_ms": ts,
+                "duration_ms": caller_self + callee_ms,
+                "status_code": "STATUS_CODE_OK",
+                "http_status": 200,
+            }
+        )
+        traces.append(
+            {
+                "trace_id": tid,
+                "span_id": f"sp-child-{i}",
+                "parent_span_id": f"sp-parent-{i}",
+                "asset_ref": "workload:checkoutservice",
+                "service": "checkoutservice",
+                "start_ts_ms": ts + 2,
+                "duration_ms": callee_ms,
+                "status_code": "STATUS_CODE_OK",
+                "http_status": 200,
+            }
+        )
+
+    findings = score_snapshot_traces_and_events(traces, [], snapshot_id="snap-trace-self")
+    assert len(findings) == 1
+    assert findings[0].asset_ref == "workload:checkoutservice"
+    assert findings[0].signal_name == "trace.red.self_latency_ms"
+
+    snap = IncidentSnapshotV1(
+        snapshot_id="snap-trace-self",
+        incident_id="inc-trace-self",
+        t_true_start_ms=_T0_MS + 180_000,
+        horizons=SnapshotHorizonsV1(
+            micro=HorizonWindowV1(start_ms=_T0_MS, end_ms=_T0_MS + 360_000),
+            meso=HorizonWindowV1(start_ms=_T0_MS, end_ms=_T0_MS + 360_000),
+            macro=HorizonWindowV1(start_ms=_T0_MS - 86_400_000, end_ms=_T0_MS - 86_040_000),
+        ),
+        asset_graph=AssetGraphSnapshotV1(
+            graph_version="g-trace-self",
+            generated_at="2026-12-21T00:00:00Z",
+            nodes=[
+                AssetGraphNodeV1(ref="workload:frontend", kind="workload", id="frontend", name="frontend"),
+                AssetGraphNodeV1(ref="workload:checkoutservice", kind="workload", id="checkoutservice", name="checkoutservice"),
+            ],
+            edges=[
+                AssetGraphEdgeV1(id="e1", kind="depends_on", src_ref="workload:frontend", dst_ref="workload:checkoutservice"),
+            ],
+        ),
+        artifacts=SnapshotArtifactURIsV1(),
+        sha256="deadbeef",
+    )
+    bundle = run_arimms_dp(
+        snap,
+        metrics_meso=[],
+        metrics_macro_baseline=[],
+        logs_micro=[],
+        traces_micro=traces,
+        change_events_meso=[],
+    )
+    assert bundle.rca_hypotheses[0]["root_asset_ref"] == "workload:checkoutservice"
