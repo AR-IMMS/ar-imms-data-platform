@@ -244,11 +244,101 @@ def snapshot_local_prometheus(out_parquet: Path, container: str = "ar-imms-prome
     return len(rows)
 
 
+def _select_trace_candidates(out_dir: Path, max_cases: int) -> list[str]:
+    """Select already-fetched re2ob_/re3ob_ cases prioritizing delay/loss faults."""
+    if not out_dir.exists():
+        return []
+    priority_re2: list[str] = []
+    other_re3: list[str] = []
+    for p in sorted(out_dir.iterdir()):
+        if not p.is_dir():
+            continue
+        name = p.name
+        if name.startswith("re2ob_"):
+            parts = name.split("_")
+            if len(parts) >= 4 and parts[2] in {"delay", "loss"}:
+                priority_re2.append(name)
+        elif name.startswith("re3ob_"):
+            other_re3.append(name)
+
+    # Sort round-robin by run number then fault/service for even coverage.
+    def _rr_key(name: str) -> tuple[int, str, str]:
+        parts = name.split("_")
+        try:
+            run_n = int(parts[3]) if len(parts) >= 4 else 99
+        except ValueError:
+            run_n = 99
+        return (run_n, parts[2] if len(parts) > 2 else "", parts[1] if len(parts) > 1 else "")
+
+    priority_re2.sort(key=_rr_key)
+    other_re3.sort(key=_rr_key)
+    combined = priority_re2 + other_re3
+    return combined[: max(0, max_cases)]
+
+
+def fetch_rcaeval_traces_subset(
+    out_dir: Path,
+    *,
+    max_trace_bytes: int = 85 * 1024 * 1024,
+    max_cases: int = 15,
+) -> dict[str, object]:
+    """Download ``traces.parquet`` for a compact subset of re2ob/re3ob cases within budget."""
+    if max_trace_bytes <= 0 or max_cases <= 0:
+        return {"status": "skipped", "downloaded": 0, "total_bytes": 0, "total_mb": 0.0}
+
+    candidates = _select_trace_candidates(out_dir, max_cases=max_cases)
+    downloaded = 0
+    skipped_existing = 0
+    unavailable = 0
+    total_bytes = 0
+    included: list[str] = []
+
+    for case_name in candidates:
+        target = out_dir / case_name / "traces.parquet"
+        if target.exists() and target.stat().st_size > 0:
+            sz = target.stat().st_size
+            if total_bytes + sz > max_trace_bytes:
+                break
+            total_bytes += sz
+            skipped_existing += 1
+            included.append(case_name)
+            continue
+        if total_bytes >= max_trace_bytes:
+            break
+        url = f"{RCAEVAL_HF_FILE_BASE}/{case_name}/traces.parquet"
+        try:
+            raw = _download_bytes(url, timeout=90.0)
+        except (HTTPError, URLError, TimeoutError, OSError):
+            unavailable += 1
+            continue
+        if total_bytes + len(raw) > max_trace_bytes:
+            # Respect strict byte cap before persisting an oversized file.
+            continue
+        target.write_bytes(raw)
+        total_bytes += len(raw)
+        downloaded += 1
+        included.append(case_name)
+
+    return {
+        "status": "ok" if (downloaded + skipped_existing) > 0 else "unavailable",
+        "source": "huggingface:phamquiluan/RCAEval",
+        "downloaded": downloaded,
+        "skipped_existing": skipped_existing,
+        "unavailable": unavailable,
+        "cases_count": len(included),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "cases": included,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch lightweight real evaluation dataset subsets")
     parser.add_argument("--data-root", default=".local-data")
     parser.add_argument("--max-rcaeval-cases", type=int, default=500)
     parser.add_argument("--max-rcaeval-mb", type=int, default=250)
+    parser.add_argument("--max-trace-mb", type=int, default=85)
+    parser.add_argument("--max-trace-cases", type=int, default=15)
     args = parser.parse_args()
 
     root = Path(args.data_root)
@@ -271,6 +361,11 @@ def main() -> int:
         raw_root / "rcaeval",
         max_cases=args.max_rcaeval_cases,
         max_bytes=max(1, args.max_rcaeval_mb) * 1024 * 1024,
+    )
+    summary["rcaeval_traces"] = fetch_rcaeval_traces_subset(
+        raw_root / "rcaeval",
+        max_trace_bytes=max(0, args.max_trace_mb) * 1024 * 1024,
+        max_cases=max(0, args.max_trace_cases),
     )
     summary["live_prometheus_rows"] = snapshot_local_prometheus(
         root / "telemetry" / "v1" / "live-prom" / "part-000.parquet"

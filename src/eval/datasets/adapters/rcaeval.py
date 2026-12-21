@@ -273,6 +273,102 @@ def _load_parquet_logs(
     return out
 
 
+def _load_parquet_traces(
+    trace_path: Path,
+    *,
+    inject_s: float,
+    known_services: set[str],
+    max_per_service_phase: int = 120,
+) -> list[dict[str, Any]]:
+    """Read optional RCAEval ``traces.parquet`` computing exact ``self_duration_ms`` before sampling."""
+    if not trace_path.exists():
+        return []
+    wanted_cols = [
+        "traceID",
+        "spanID",
+        "parentSpanID",
+        "serviceName",
+        "startTimeMillis",
+        "duration",
+        "statusCode",
+    ]
+    try:
+        tbl = pq.read_table(trace_path, columns=wanted_cols)
+    except Exception:
+        return []
+    if tbl.num_rows == 0:
+        return []
+
+    win_start_ms = (inject_s - 300.0) * 1000.0
+    win_end_ms = (inject_s + 300.0) * 1000.0
+    inject_ms = inject_s * 1000.0
+
+    tids = tbl["traceID"].to_pylist()
+    sids = tbl["spanID"].to_pylist()
+    pids = tbl["parentSpanID"].to_pylist()
+    svcs = tbl["serviceName"].to_pylist()
+    starts = tbl["startTimeMillis"].to_pylist()
+    durs = tbl["duration"].to_pylist()
+    codes = tbl["statusCode"].to_pylist()
+
+    # Pass 1: accumulate direct child inclusive durations (in ms; RCAEval duration is microseconds).
+    child_sum_ms: dict[tuple[str, str], float] = defaultdict(float)
+    in_window: list[tuple[str, str, str, str, int, float, Any]] = []
+    for tid_r, sid_r, pid_r, svc_r, ts_r, dur_r, code_r in zip(tids, sids, pids, svcs, starts, durs, codes):
+        if ts_r is None or dur_r is None:
+            continue
+        ts_ms = float(ts_r)
+        if not (win_start_ms <= ts_ms <= win_end_ms):
+            continue
+        dur_ms = max(0.0, float(dur_r) / 1000.0)
+        tid = str(tid_r or "")
+        sid = str(sid_r or "")
+        pid = str(pid_r or "")
+        svc = str(svc_r or "").strip()
+        if tid and pid:
+            child_sum_ms[(tid, pid)] += dur_ms
+        if svc in known_services:
+            in_window.append((tid, sid, pid, svc, int(ts_ms), dur_ms, code_r))
+
+    if not in_window:
+        return []
+
+    # Pass 2: compute exact self_duration_ms and bucket by (svc, pre/post).
+    pre_by_svc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    post_by_svc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tid, sid, pid, svc, ts_ms, dur_ms, code_r in in_window:
+        c_sum = child_sum_ms.get((tid, sid), 0.0) if (tid and sid) else 0.0
+        self_ms = max(0.0, dur_ms - c_sum)
+        code_str = str(code_r).strip().upper() if code_r is not None else ""
+        is_err = code_str not in {"", "0", "OK", "NONE", "STATUS_CODE_OK"}
+        row = {
+            "trace_id": tid,
+            "span_id": sid,
+            "parent_span_id": pid,
+            "asset_ref": f"workload:{svc}",
+            "service": svc,
+            "start_ts_ms": ts_ms,
+            "duration_ms": round(dur_ms, 3),
+            "self_duration_ms": round(self_ms, 3),
+            "status_code": "STATUS_CODE_ERROR" if is_err else "STATUS_CODE_OK",
+            "http_status": 500 if is_err else 200,
+        }
+        if ts_ms < inject_ms:
+            pre_by_svc[svc].append(row)
+        else:
+            post_by_svc[svc].append(row)
+
+    out: list[dict[str, Any]] = []
+    for svc in sorted(set(pre_by_svc.keys()) | set(post_by_svc.keys())):
+        pre_list = pre_by_svc.get(svc, [])
+        post_list = post_by_svc.get(svc, [])
+        stride = max(1, max(len(pre_list), len(post_list)) // max(1, max_per_service_phase))
+        out.extend(pre_list[::stride])
+        out.extend(post_list[::stride])
+    out.sort(key=lambda r: r["start_ts_ms"])
+    return out
+
+
 def _dataset_key_for_case(case_name: str, enrichment: dict[str, Any]) -> str:
     prefix = case_name.split("_", 1)[0].lower()
     if prefix.endswith("ss") and "rcaeval_sockshop" in enrichment["datasets"]:
@@ -317,6 +413,16 @@ def load_rcaeval_subset(
                 inject_s=inject_ms / 1000.0,
                 known_services=known_services,
             )
+            traces_micro = _load_parquet_traces(
+                pq_path.parent / "traces.parquet",
+                inject_s=inject_ms / 1000.0,
+                known_services=known_services,
+            )
+            missing: list[str] = []
+            if not logs_micro:
+                missing.append("logs")
+            if not traces_micro:
+                missing.append("traces")
             t_start = inject_ms - 120_000
             snap_id = f"snap-rcaeval-{idx:03d}"
             gt = GoldenCaseGroundTruthV1(
@@ -339,8 +445,9 @@ def load_rcaeval_subset(
                     metrics_meso=meso_rows,
                     metrics_macro_baseline=macro_rows,
                     logs_micro=logs_micro,
+                    traces_micro=traces_micro,
                     ground_truth=gt,
-                    missing_sources=["traces"] if logs_micro else ["logs", "traces"],
+                    missing_sources=missing,
                 )
             )
         if refs:

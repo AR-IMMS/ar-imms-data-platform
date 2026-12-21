@@ -192,3 +192,62 @@ def test_real_format_fixtures_rcaeval_parquet_smd_and_loghub_exception(tmp_path:
     # Chronic noisy queue-master warnings must be suppressed; carts must remain Rank #1!
     assert all(f.asset_ref != "workload:queue-master" for f in b_ss.findings if f.signal_type == "log")
     assert b_ss.rca_hypotheses[0]["root_asset_ref"] == "workload:carts"
+
+    # 5. Online Boutique RE2 full 3-modality fixture (metrics + logs + traces with self-time).
+    ob_dir = tmp_path / "rcaeval_full" / "re2ob_checkoutservice_delay_1"
+    ob_dir.mkdir(parents=True)
+    (ob_dir / "inject_time.txt").write_text(str(inj_s), encoding="utf-8")
+    pq.write_table(
+        pa.table(
+            {
+                "time": times,
+                "checkoutservice_cpu": [10.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(len(times))],
+                "frontend_latency": [15.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(len(times))],
+            }
+        ),
+        ob_dir / "metrics.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "timestamp": [inj_s + i * 5 for i in range(4)],
+                "container_name": ["checkoutservice"] * 4,
+                "message": [f"WARN slow RPC deadline exceeded seq={i}" for i in range(4)],
+            }
+        ),
+        ob_dir / "logs.parquet",
+    )
+    tr_ids, tr_sids, tr_pids, tr_svcs, tr_ts, tr_durs, tr_codes = [], [], [], [], [], [], []
+    for i in range(24):
+        ts_ms = (inj_s - 240 + i * 20) * 1000
+        callee_us = (10_000 if ts_ms < inj_s * 1000 else 320_000)
+        parent_us = 10_000 + callee_us
+        tid = f"t-{i:03d}"
+        tr_ids.extend([tid, tid])
+        tr_sids.extend([f"p-{i}", f"c-{i}"])
+        tr_pids.extend(["", f"p-{i}"])
+        tr_svcs.extend(["frontend", "checkoutservice"])
+        tr_ts.extend([ts_ms, ts_ms + 1])
+        tr_durs.extend([parent_us, callee_us])
+        tr_codes.extend([0, 0])
+    pq.write_table(
+        pa.table(
+            {
+                "traceID": tr_ids,
+                "spanID": tr_sids,
+                "parentSpanID": tr_pids,
+                "serviceName": tr_svcs,
+                "startTimeMillis": tr_ts,
+                "duration": tr_durs,
+                "statusCode": tr_codes,
+            }
+        ),
+        ob_dir / "traces.parquet",
+    )
+    full_refs = load_rcaeval_subset(store, root_dir=tmp_path / "rcaeval_full", enrichment_path=enrichment_path)
+    assert len(full_refs) == 1
+    snap_f, gt_f, b_f = _assert_snapshot_clean_and_runnable(store, full_refs[0].manifest_uri, full_refs[0].ground_truth_uri)
+    assert snap_f.missing_sources == []
+    assert gt_f.root_cause_asset_ref == "workload:checkoutservice"
+    assert {"log", "trace"} <= {f.signal_type for f in b_f.findings}
+    assert b_f.rca_hypotheses[0]["root_asset_ref"] == "workload:checkoutservice"
