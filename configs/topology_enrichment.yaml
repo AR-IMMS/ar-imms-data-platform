@@ -1,0 +1,141 @@
+# AR-IMMS Real-Dataset Topology Enrichment (Phase 0 Scope)
+# Strict hierarchy: Site -> Room -> Rack -> Server/Cooling -> Workload
+# Allowed edges ONLY: contains, runs_on, depends_on, cooled_by
+# Explicitly EXCLUDES PDU nodes and powered_by edges.
+version: "1.0"
+allowed_edges:
+  - contains
+  - runs_on
+  - depends_on
+  - cooled_by
+
+default_site:
+  ref: "site:dc-eval-01"
+  id: "dc-eval-01"
+  name: "Eval Data Center"
+
+default_room:
+  ref: "room:hall-a"
+  id: "hall-a"
+  name: "Server Hall A"
+
+datasets:
+  rcaeval:
+    rack_ref: "rack:r-rcaeval-1"
+    cooling_ref: "asset:crac-eval-01"
+    services:
+      frontend:
+        host_ref: "asset:srv-rcaeval-01"
+        depends_on: [adservice, cartservice, checkoutservice, currencyservice, productcatalogservice, recommendationservice, shippingservice]
+      cartservice:
+        host_ref: "asset:srv-rcaeval-01"
+        depends_on: [redis, redis-cart]
+      checkoutservice:
+        host_ref: "asset:srv-rcaeval-02"
+        depends_on: [cartservice, currencyservice, emailservice, paymentservice, productcatalogservice, shippingservice]
+      recommendationservice:
+        host_ref: "asset:srv-rcaeval-02"
+        depends_on: [productcatalogservice]
+      paymentservice:
+        host_ref: "asset:srv-rcaeval-02"
+        depends_on: []
+      adservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      currencyservice:
+        host_ref: "asset:srv-rcaeval-04"
+        depends_on: []
+      emailservice:
+        host_ref: "asset:srv-rcaeval-04"
+        depends_on: []
+      productcatalogservice:
+        host_ref: "asset:srv-rcaeval-05"
+        depends_on: []
+      shippingservice:
+        host_ref: "asset:srv-rcaeval-05"
+        depends_on: []
+      redis:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      redis-cart:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+
+  rcaeval_sockshop:
+    rack_ref: "rack:r-sockshop-1"
+    cooling_ref: "asset:crac-eval-01"
+    services:
+      front-end:
+        host_ref: "asset:srv-ss-01"
+        depends_on: [carts, catalogue, orders, user]
+      orders:
+        host_ref: "asset:srv-ss-02"
+        depends_on: [carts, orders-db, payment, shipping, user]
+      carts:
+        host_ref: "asset:srv-ss-01"
+        depends_on: [carts-db]
+      catalogue:
+        host_ref: "asset:srv-ss-03"
+        depends_on: [catalogue-db]
+      user:
+        host_ref: "asset:srv-ss-04"
+        depends_on: [user-db]
+      shipping:
+        host_ref: "asset:srv-ss-05"
+        depends_on: [rabbitmq]
+      queue-master:
+        host_ref: "asset:srv-ss-05"
+        depends_on: [rabbitmq]
+      payment:
+        host_ref: "asset:srv-ss-02"
+        depends_on: []
+      carts-db:
+        host_ref: "asset:srv-ss-01"
+        depends_on: []
+      catalogue-db:
+        host_ref: "asset:srv-ss-03"
+        depends_on: []
+      orders-db:
+        host_ref: "asset:srv-ss-02"
+        depends_on: []
+      user-db:
+        host_ref: "asset:srv-ss-04"
+        depends_on: []
+      rabbitmq:
+        host_ref: "asset:srv-ss-05"
+        depends_on: []
+      rabbitmq-exporter:
+        host_ref: "asset:srv-ss-05"
+        depends_on: []
+      session-db:
+        host_ref: "asset:srv-ss-04"
+        depends_on: []
+
+  smd:
+    rack_ref: "rack:r-smd-1"
+    cooling_ref: "asset:crac-smd-01"
+    machines:
+      machine-1-1:
+        host_ref: "asset:srv-smd-1-1"
+        workload_ref: "workload:smd-worker-1-1"
+      machine-1-2:
+        host_ref: "asset:srv-smd-1-2"
+        workload_ref: "workload:smd-worker-1-2"
+
+  loghub:
+    rack_ref: "rack:r-loghub-1"
+    cooling_ref: "asset:crac-loghub-01"
+    hosts:
+      hdfs-nn-01:
+        host_ref: "asset:srv-hdfs-nn-01"
+        workload_ref: "workload:hdfs-namenode"
+      bgl-cn-01:
+        host_ref: "asset:srv-bgl-cn-01"
+        workload_ref: "workload:bgl-compute"
+      openstack-ctl-01:
+        host_ref: "asset:srv-os-ctl-01"
+        workload_ref: "workload:openstack-nova"
+
+  live_r2:
+    rack_ref: "rack:r-live-1"
+    cooling_ref: "asset:crac-live-01"

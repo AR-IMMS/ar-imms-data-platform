@@ -25,6 +25,7 @@ runtime = [
     "httpx>=0.27.0",
     "langgraph>=0.2.0",
     "qdrant-client>=1.12.0",
+    "nats-py>=2.9.0",
 ]
 eval = [
     "scikit-learn>=1.5.0",
@@ -50,6 +51,7 @@ arimms-dp = "eval.cli:main"
 packages = [
     "src/contracts",
     "src/storage",
+    "src/snapshot_builder",
     "src/arimms_dp",
     "src/knowledge",
     "src/ai_runtime",
@@ -62,9 +64,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.importlinter]
+include_external_packages = true
 root_packages = [
     "contracts",
     "storage",
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -77,6 +81,7 @@ type = "forbidden"
 source_modules = ["contracts"]
 forbidden_modules = [
     "storage",
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -84,10 +89,11 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Storage isolation: storage must never import engine, knowledge, ai_runtime, or eval"
+name = "Storage isolation: storage must never import engine, snapshot_builder, knowledge, ai_runtime, or eval"
 type = "forbidden"
 source_modules = ["storage"]
 forbidden_modules = [
+    "snapshot_builder",
     "arimms_dp",
     "knowledge",
     "ai_runtime",
@@ -95,9 +101,10 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Anti-leakage: engine, ai_runtime, and knowledge must never import eval or gt_reader"
+name = "Anti-leakage: snapshot_builder, engine, ai_runtime, and knowledge must never import eval or gt_reader"
 type = "forbidden"
 source_modules = [
+    "snapshot_builder",
     "arimms_dp",
     "ai_runtime",
     "knowledge",
@@ -112,11 +119,49 @@ name = "AI runtime read-only storage boundary"
 type = "forbidden"
 source_modules = ["ai_runtime"]
 forbidden_modules = [
-    "storage.store",
-    "storage.compaction",
-    "storage.manifest",
+    "storage",
+    "duckdb",
+]
+
+[[tool.importlinter.contracts]]
+name = "Hot-path no-DuckDB / no-offline-parquet boundary"
+type = "forbidden"
+source_modules = [
+    "snapshot_builder",
+    "ai_runtime",
+    "knowledge",
+    "arimms_dp.pipeline",
+    "arimms_dp.fusion",
+    "arimms_dp.router",
+    "arimms_dp.rca",
+    "arimms_dp.traces_events",
+    "arimms_dp.metrics.snapshot_scorer",
+    "arimms_dp.logs.snapshot_scorer",
+]
+forbidden_modules = [
+    "duckdb",
+    "storage.duckdb_client",
     "storage.parquet_io",
-    "storage.gt_reader",
+    "storage.aligned_reader",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layering: arimms_dp must not depend on upper layers"
+type = "forbidden"
+source_modules = ["arimms_dp"]
+forbidden_modules = [
+    "knowledge",
+    "snapshot_builder",
+    "ai_runtime",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layering: knowledge must not depend on snapshot_builder or ai_runtime"
+type = "forbidden"
+source_modules = ["knowledge"]
+forbidden_modules = [
+    "snapshot_builder",
+    "ai_runtime",
 ]
 
 [tool.uv]

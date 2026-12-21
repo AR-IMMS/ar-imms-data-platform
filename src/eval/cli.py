@@ -69,7 +69,96 @@ def main(argv: list[str] | None = None) -> int:
     p_ev.add_argument("--seed", type=int, default=42)
     p_ev.add_argument("--git-sha", default="")
 
+    p_es = sub.add_parser("eval-snapshots", help="Run unified snapshot eval suite across RCAEval/SMD/LogHub/live Parquet")
+    _add_common_flags(p_es)
+    p_es.add_argument("--report-out", default="eval-snapshots-report.json")
+    p_es.add_argument("--release-id", default="rel-local-eval")
+    p_es.add_argument("--mlflow-uri", default="")
+    p_es.add_argument("--rcaeval-dir", default="")
+    p_es.add_argument("--max-rcaeval-cases", type=int, default=500)
+    p_es.add_argument("--smd-dir", default="")
+    p_es.add_argument("--loghub-file", default="")
+    p_es.add_argument("--parquet-prefix", default="telemetry/v1")
+
+    p_pr = sub.add_parser("promote", help="Promote an immutable ReleaseManifestV1 to shadow/canary/production")
+    _add_common_flags(p_pr)
+    p_pr.add_argument("--release-id", required=True)
+    p_pr.add_argument("--alias", default="production", choices=["shadow", "canary", "production"])
+    p_pr.add_argument("--report-path", required=True)
+    p_pr.add_argument("--qdrant-snapshot-id", default=None)
+
+    p_rb = sub.add_parser("rollback", help="Atomically roll back an alias to a prior immutable release")
+    _add_common_flags(p_rb)
+    p_rb.add_argument("--alias", default="production", choices=["shadow", "canary", "production"])
+    p_rb.add_argument("--target-release-id", required=True)
+
     args = parser.parse_args(argv)
+    if args.cmd in {"eval-snapshots", "promote", "rollback"}:
+        store = LocalFSStore(args.data_root)
+        if args.cmd == "eval-snapshots":
+            from eval.datasets.adapters import (
+                load_live_r2_normal_snapshot,
+                load_loghub_subset,
+                load_rcaeval_subset,
+                load_smd_subset,
+            )
+            from eval.harness.snapshot_eval import evaluate_golden_snapshots
+
+            enrichment = Path("configs/topology_enrichment.yaml")
+            rcaeval_dir = Path(args.rcaeval_dir) if args.rcaeval_dir else None
+            smd_dir = Path(args.smd_dir) if args.smd_dir else None
+            loghub_file = Path(args.loghub_file) if args.loghub_file else None
+            cases = [
+                *load_rcaeval_subset(store, root_dir=rcaeval_dir, max_cases=args.max_rcaeval_cases, enrichment_path=enrichment),
+                *load_smd_subset(store, root_dir=smd_dir, enrichment_path=enrichment),
+                *load_loghub_subset(store, log_file=loghub_file, enrichment_path=enrichment),
+                *load_live_r2_normal_snapshot(store, parquet_prefix=args.parquet_prefix, enrichment_path=enrichment),
+            ]
+            report = evaluate_golden_snapshots(store, cases, release_id=args.release_id)
+            out_path = Path(args.data_root) / args.report_out
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+            if args.mlflow_uri:
+                from eval.mlflow_tracker import log_eval_run
+
+                run_id = log_eval_run(
+                    "arimms-snapshot-eval",
+                    params={
+                        "release_id": args.release_id,
+                        "feature_set_hash": report["feature_set_hash"],
+                        "cases_evaluated": report["cases_evaluated"],
+                    },
+                    metrics=report["metrics"],
+                    tracking_uri=args.mlflow_uri,
+                    artifact_path=out_path,
+                    run_name=args.release_id,
+                )
+                print(f"mlflow logged: run_id={run_id}")
+            print(f"eval-snapshots complete: report={out_path} gate_passed={report['gate_passed']} metrics={report['metrics']}")
+            return 0 if report["gate_passed"] else 1
+
+        from eval.promote import build_release_manifest, promote_release, rollback_release
+
+        if args.cmd == "promote":
+            rep = json.loads(Path(args.report_path).read_text(encoding="utf-8"))
+            if not rep.get("gate_passed", False):
+                print(f"error: refusing to promote failing eval report: {rep.get('gate_failures')}", file=sys.stderr)
+                return 1
+            manifest = build_release_manifest(
+                release_id=args.release_id,
+                feature_set_hash=str(rep["feature_set_hash"]),
+                eval_metrics={k: float(v) for k, v in dict(rep["metrics"]).items() if v is not None},
+                alias=args.alias,
+                qdrant_snapshot_id=args.qdrant_snapshot_id,
+            )
+            ptr = promote_release(store, manifest, target_alias=args.alias)
+            print(f"promoted: alias={ptr['alias']} release_id={ptr['release_id']}")
+            return 0
+
+        ptr = rollback_release(store, args.alias, args.target_release_id)
+        print(f"rolled back: alias={ptr['alias']} release_id={ptr['release_id']}")
+        return 0
+
     bundle = load_bundle(Path(args.definitions), Path(args.schemas))
     store = LocalFSStore(args.data_root)
 
