@@ -25,10 +25,17 @@ class TopologyPageRankRanker(BaseRCARanker):
 
     name = "topology_pagerank"
 
-    def __init__(self, damping: float = 0.65, max_iter: int = 200, tol: float = 1e-9) -> None:
+    def __init__(
+        self,
+        damping: float = 0.60,
+        max_iter: int = 200,
+        tol: float = 1e-9,
+        causal_slack_ms: int = 30_000,
+    ) -> None:
         self.damping = damping
         self.max_iter = max_iter
         self.tol = tol
+        self.causal_slack_ms = causal_slack_ms
 
     def rank(
         self,
@@ -55,19 +62,33 @@ class TopologyPageRankRanker(BaseRCARanker):
         idx = {eid: i for i, eid in enumerate(nodes)}
         adj = np.zeros((n, n), dtype=np.float64)
 
-        # Count anomalous children per container parent so single-host faults do not
-        # artificially promote an uninstrumented Rack/Room above the actual faulty node.
+        # Count ONLY direct anomalous children per container parent so microservice
+        # cascades do not escalate to a Rack/Room while multi-host physical faults still do.
         anomalous_children_by_parent: dict[str, int] = {}
         active_nodes = {k for k, v in raw_scores.items() if v > 0}
-        # Include direct hosts of anomalous workloads via runs_on edges.
-        anomalous_hosts = set(active_nodes)
-        for ed in topology_edges:
-            if str(ed.get("kind") or "") == "runs_on" and str(ed["src_entity_id"]) in active_nodes:
-                anomalous_hosts.add(str(ed["dst_entity_id"]))
+        earliest_ts_by_entity: dict[str, int] = {
+            eid: min(int(ts) for ts, _ in series)
+            for eid, series in entity_scores_by_ts.items()
+            if series
+        }
+        # Mirror legacy container:<host>:<svc> activity onto bridge service:<svc> nodes
+        # so causal gating works identically across L1/L2 and Snapshot graphs.
+        effective_active = set(active_nodes)
+        effective_earliest = dict(earliest_ts_by_entity)
+        for eid in list(active_nodes):
+            if eid.startswith("container:"):
+                svc_id = f"service:{eid.split(':')[-1]}"
+                if svc_id in idx:
+                    effective_active.add(svc_id)
+                    ts_e = earliest_ts_by_entity.get(eid)
+                    if ts_e is not None:
+                        prev = effective_earliest.get(svc_id)
+                        effective_earliest[svc_id] = ts_e if prev is None else min(prev, ts_e)
+
         for ed in topology_edges:
             if str(ed.get("kind") or "") == "contains":
                 src, dst = str(ed["src_entity_id"]), str(ed["dst_entity_id"])
-                if dst in anomalous_hosts:
+                if dst in active_nodes:
                     anomalous_children_by_parent[src] = anomalous_children_by_parent.get(src, 0) + 1
 
         for ed in topology_edges:
@@ -79,10 +100,15 @@ class TopologyPageRankRanker(BaseRCARanker):
             wt = max(1e-6, float(ed.get("weight", 1.0)))
             i, j = idx[src], idx[dst]
             if kind in {"calls", "depends_on"}:
-                adj[i, j] += wt
+                # Gate propagation to active callees that did not start significantly later than caller.
+                if dst in effective_active:
+                    src_ts = effective_earliest.get(src)
+                    dst_ts = effective_earliest.get(dst)
+                    if src_ts is None or dst_ts is None or dst_ts <= src_ts + self.causal_slack_ms:
+                        adj[i, j] += wt
             elif kind == "runs_on":
                 # Keep workload faults anchored on the workload when its host is healthy.
-                run_w = 0.75 * wt if dst in active_nodes else 0.35 * wt
+                run_w = 0.60 * wt if dst in active_nodes else 0.15 * wt
                 adj[i, j] += run_w
                 adj[j, i] += 0.25 * wt
             elif kind == "cooled_by":
@@ -91,16 +117,16 @@ class TopologyPageRankRanker(BaseRCARanker):
             elif kind == "contains":
                 # Escalate UP to a shared Rack/Room parent strongly only when 2+ children fail.
                 shared_count = anomalous_children_by_parent.get(src, 0)
-                up_scale = 1.0 if shared_count >= 2 else 0.15
+                up_scale = 2.5 if shared_count >= 2 else 0.15
                 adj[j, i] += up_scale * wt
                 adj[i, j] += 0.1 * wt
             else:
                 adj[i, j] += wt
 
-        # Mild self-retention prevents isolated anomalous nodes from losing all mass to neighbors.
+        # Strong self-retention keeps direct evidence dominant over graph sink inertia.
         for eid in active_nodes:
             i = idx[eid]
-            adj[i, i] += 0.5
+            adj[i, i] += 1.5
 
         # Bridge service:<name> <-> container:<host>:<name> for legacy L1/L2 offline graphs.
         for eid in nodes:

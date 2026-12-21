@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import math
+import re
 from typing import Any
 
 from arimms_dp.fusion import fuse_chronological_findings
@@ -13,6 +15,22 @@ from arimms_dp.rca.pagerank import TopologyPageRankRanker
 from arimms_dp.router import assess_freshness, infer_signal_profile
 from arimms_dp.traces_events.snapshot_scorer import score_snapshot_traces_and_events
 from contracts.v1 import EvidenceBundleV1, IncidentSnapshotV1
+
+
+_Z_RE = re.compile(r"z=([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+
+
+def _finding_causal_strength(finding: Any) -> float:
+    """Return an unsaturated causal deviation weight for RCA ranking."""
+    match = _Z_RE.search(str(getattr(finding, "deviation", "") or ""))
+    if match:
+        try:
+            z_val = float(match.group(1))
+        except ValueError:
+            z_val = 0.0
+        if math.isfinite(z_val) and z_val > 0.0:
+            return math.log1p(min(z_val, 200.0))
+    return max(0.5, float(getattr(finding, "score", 0.0)) * 3.0)
 
 
 def _iso_to_ms(raw: str) -> int:
@@ -102,7 +120,7 @@ def run_arimms_dp(
     for f in active_findings:
         ts_ms = _iso_to_ms(f.onset_at)
         onset_candidates.append(ts_ms)
-        entity_scores[f.asset_ref].append((ts_ms, f.score))
+        entity_scores[f.asset_ref].append((ts_ms, _finding_causal_strength(f)))
         if f.evidence is not None:
             evidence_by_asset[f.asset_ref].append(f.evidence.query_ref)
 

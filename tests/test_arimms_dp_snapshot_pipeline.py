@@ -230,3 +230,75 @@ def test_single_sample_spike_filtered_by_consecutive_persistence() -> None:
         "%Y-%m-%dT%H:%M:%SZ"
     )
     assert findings_sustained[0].onset_at == expected_onset
+
+
+def test_pipeline_causal_strength_ranks_strong_early_root_over_weak_late_leaf() -> None:
+    macro = [
+        {
+            "ts_ms": _T0_MS - 86_400_000 + i * 15_000,
+            "asset_ref": ref,
+            "metric_name": f"{ref}_lat",
+            "value": 10.0 + (0.2 if i % 2 == 0 else -0.2),
+        }
+        for ref in ("workload:checkout", "workload:catalog")
+        for i in range(20)
+    ]
+    meso = [
+        {
+            "ts_ms": _T0_MS + i * 15_000,
+            "asset_ref": "workload:checkout",
+            "metric_name": "workload:checkout_lat",
+            "value": 45.0 if i >= 4 else 10.0,  # early huge spike (~z=175)
+        }
+        for i in range(24)
+    ] + [
+        {
+            "ts_ms": _T0_MS + i * 15_000,
+            "asset_ref": "workload:catalog",
+            "metric_name": "workload:catalog_lat",
+            "value": 12.0 if i >= 16 else 10.0,  # late modest bump (~z=10)
+        }
+        for i in range(24)
+    ]
+    from contracts.v1 import AssetGraphEdgeV1, AssetGraphSnapshotV1, SnapshotArtifactURIsV1, SnapshotHorizonsV1, IncidentSnapshotV1
+
+    snap = IncidentSnapshotV1(
+        snapshot_id="snap-rca-onset",
+        incident_id="inc-rca-onset",
+        t_true_start_ms=_T0_MS,
+        horizons=SnapshotHorizonsV1(
+            micro=HorizonWindowV1(start_ms=_T0_MS, end_ms=_T0_MS + 360_000),
+            meso=HorizonWindowV1(start_ms=_T0_MS, end_ms=_T0_MS + 360_000),
+            macro=HorizonWindowV1(start_ms=_T0_MS - 86_400_000, end_ms=_T0_MS - 86_040_000),
+        ),
+        asset_graph=AssetGraphSnapshotV1(
+            graph_version="g-rca-onset",
+            generated_at="2026-12-21T00:00:00Z",
+            nodes=[
+                AssetGraphNodeV1(ref="rack:r1", kind="rack", id="r1", name="R1"),
+                AssetGraphNodeV1(ref="asset:srv-1", kind="asset", id="srv-1", name="S1", asset_type="SERVER"),
+                AssetGraphNodeV1(ref="asset:srv-2", kind="asset", id="srv-2", name="S2", asset_type="SERVER"),
+                AssetGraphNodeV1(ref="workload:checkout", kind="workload", id="checkout", name="checkout"),
+                AssetGraphNodeV1(ref="workload:catalog", kind="workload", id="catalog", name="catalog"),
+            ],
+            edges=[
+                AssetGraphEdgeV1(id="e1", kind="contains", src_ref="rack:r1", dst_ref="asset:srv-1"),
+                AssetGraphEdgeV1(id="e2", kind="contains", src_ref="rack:r1", dst_ref="asset:srv-2"),
+                AssetGraphEdgeV1(id="e3", kind="runs_on", src_ref="workload:checkout", dst_ref="asset:srv-1"),
+                AssetGraphEdgeV1(id="e4", kind="runs_on", src_ref="workload:catalog", dst_ref="asset:srv-2"),
+                AssetGraphEdgeV1(id="e5", kind="depends_on", src_ref="workload:checkout", dst_ref="workload:catalog"),
+            ],
+        ),
+        artifacts=SnapshotArtifactURIsV1(),
+        sha256="deadbeef",
+    )
+    bundle = run_arimms_dp(
+        snap,
+        metrics_meso=meso,
+        metrics_macro_baseline=macro,
+        logs_micro=[],
+        traces_micro=[],
+        change_events_meso=[],
+    )
+    assert bundle.rca_hypotheses
+    assert bundle.rca_hypotheses[0]["root_asset_ref"] == "workload:checkout"

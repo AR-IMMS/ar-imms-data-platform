@@ -72,3 +72,35 @@ def test_rca_metrics_and_pagerank_propagation() -> None:
     ]
     ranked = ranker.rank(scores, edges, onset_ts_ms=15_000)
     assert ranked[0][0] == "container:ubuntu-vm:edge-worker"
+
+
+def test_pagerank_eliminates_leaf_sink_bias_and_late_victim_hijack() -> None:
+    ranker = create_ranker("topology_pagerank")
+
+    # Case 1: Caller fails while leaf dependency stays healthy -> caller MUST stay #1.
+    scores_healthy_leaf = {
+        "workload:carts": [(10_000, 4.5)],
+    }
+    edges_ss = [
+        {"src_entity_id": "workload:carts", "dst_entity_id": "workload:carts-db", "kind": "depends_on", "weight": 1.0},
+        {"src_entity_id": "workload:carts", "dst_entity_id": "asset:srv-ss-01", "kind": "runs_on", "weight": 1.0},
+        {"src_entity_id": "workload:carts-db", "dst_entity_id": "asset:srv-ss-01", "kind": "runs_on", "weight": 1.0},
+    ]
+    ranked_1 = ranker.rank(scores_healthy_leaf, edges_ss, onset_ts_ms=10_000, include_uninstrumented=True)
+    assert ranked_1[0][0] == "workload:carts"
+
+    # Case 2: Early strong caller beats late weak downstream leaf.
+    scores_late_victim = {
+        "workload:checkoutservice": [(10_000, 4.8)],
+        "workload:productcatalogservice": [(190_000, 2.4)],
+    }
+    edges_ob = [
+        {"src_entity_id": "workload:checkoutservice", "dst_entity_id": "workload:productcatalogservice", "kind": "depends_on", "weight": 1.0},
+        {"src_entity_id": "rack:r1", "dst_entity_id": "asset:srv-1", "kind": "contains", "weight": 1.0},
+        {"src_entity_id": "rack:r1", "dst_entity_id": "asset:srv-2", "kind": "contains", "weight": 1.0},
+        {"src_entity_id": "workload:checkoutservice", "dst_entity_id": "asset:srv-1", "kind": "runs_on", "weight": 1.0},
+        {"src_entity_id": "workload:productcatalogservice", "dst_entity_id": "asset:srv-2", "kind": "runs_on", "weight": 1.0},
+    ]
+    ranked_2 = ranker.rank(scores_late_victim, edges_ob, onset_ts_ms=10_000, include_uninstrumented=True)
+    assert ranked_2[0][0] == "workload:checkoutservice"
+    assert ranked_2[0][0] != "rack:r1"
