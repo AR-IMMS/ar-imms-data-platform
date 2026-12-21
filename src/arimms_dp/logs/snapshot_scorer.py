@@ -27,10 +27,13 @@ def score_snapshot_logs(
     burst_window_s: int = 60,
     baseline_window_s: int = 300,
     min_error_count: int = 3,
+    min_burst_multiplier: float = 2.0,
 ) -> list[AnomalyFindingV1]:
-    """Detect ERROR/FATAL Drain3 template bursts over 60s vs 5m windows.
+    """Detect ERROR/FATAL Drain3 template bursts over 60s vs pre-fault 5m baseline.
 
-    Preserves deterministic ``sha256[:12]`` template IDs and 1-second ``onset_at``.
+    Suppresses chronic steady-state background warning/error templates that already
+    repeat at a comparable rate before the peak burst window, preserving deterministic
+    ``sha256[:12]`` template IDs and 1-second ``onset_at``.
 
     Args:
         log_rows: Micro-horizon log rows from ``SnapshotData.logs_micro``.
@@ -39,10 +42,19 @@ def score_snapshot_logs(
         burst_window_s: Active burst window width (seconds, default 60s).
         baseline_window_s: Comparison baseline window width (seconds, default 300s).
         min_error_count: Minimum matching error occurrences in burst window.
+        min_burst_multiplier: Required ratio of burst count over expected baseline count.
 
     Returns:
-        List of ``AnomalyFindingV1`` entries for bursting log templates.
+        List of ``AnomalyFindingV1`` entries for genuinely surging log templates.
     """
+    if not log_rows:
+        return []
+    all_ts = [int(r["ts_ms"]) for r in log_rows if r.get("ts_ms") is not None]
+    if not all_ts:
+        return []
+    global_min_ts = min(all_ts)
+    global_max_ts = max(all_ts)
+
     error_rows = [
         r for r in log_rows if str(r.get("severity") or "").upper() in _ERROR_SEVERITIES
     ]
@@ -63,23 +75,52 @@ def score_snapshot_logs(
 
     for (asset_ref, template_id), entries in sorted(grouped.items()):
         entries.sort(key=lambda pair: pair[0])
-        end_ts = entries[-1][0]
-        burst_start = end_ts - burst_ms
-        base_start = end_ts - base_ms
+        ts_list = [ts for ts, _ in entries]
 
-        burst_hits = [ts for ts, _ in entries if ts >= burst_start]
-        if len(burst_hits) < min_error_count:
+        # O(n) sliding window to locate the earliest peak burst window.
+        best_left = 0
+        best_right = 0
+        best_count = 0
+        left = 0
+        for right, ts_r in enumerate(ts_list):
+            while ts_r - ts_list[left] >= burst_ms:
+                left += 1
+            count = right - left + 1
+            if count > best_count:
+                best_count = count
+                best_left = left
+                best_right = right
+
+        if best_count < min_error_count:
             continue
 
-        base_hits = [ts for ts, _ in entries if base_start <= ts < burst_start]
-        base_rate_per_burst = (
-            len(base_hits) * (burst_ms / max(1, base_ms - burst_ms))
-            if base_ms > burst_ms
-            else 0.0
-        )
-        raw_ratio = (len(burst_hits) - base_rate_per_burst) / max(1.0, base_rate_per_burst)
-        onset_ms = burst_hits[0]
-        pattern = entries[0][1]
+        burst_start = ts_list[best_left]
+        burst_end = ts_list[best_right]
+
+        # Compare peak burst rate against pre-fault background rate (or non-burst span
+        # if the peak sits right at the start of the observation window).
+        pre_span_ms = burst_start - global_min_ts
+        if pre_span_ms >= burst_ms:
+            win_lo = max(global_min_ts, burst_start - base_ms)
+            pre_hits = sum(1 for ts in ts_list if win_lo <= ts < burst_start)
+            eff_pre_ms = min(base_ms, pre_span_ms)
+            base_rate_per_burst = pre_hits * (burst_ms / max(1, eff_pre_ms))
+        else:
+            total_span_ms = max(burst_ms, global_max_ts - global_min_ts)
+            other_span_ms = max(0, total_span_ms - burst_ms)
+            if other_span_ms >= burst_ms:
+                other_hits = len(ts_list) - best_count
+                base_rate_per_burst = other_hits * (burst_ms / max(1, other_span_ms))
+            else:
+                base_rate_per_burst = 0.0
+
+        # Suppress chronic steady-state background warning/error templates.
+        if base_rate_per_burst > 0.0 and best_count < (min_burst_multiplier * base_rate_per_burst):
+            continue
+
+        raw_ratio = (best_count - base_rate_per_burst) / max(1.0, base_rate_per_burst)
+        onset_ms = burst_start
+        pattern = entries[best_left][1]
 
         findings.append(
             AnomalyFindingV1(
@@ -88,14 +129,14 @@ def score_snapshot_logs(
                 signal_name=f"drain:{template_id}",
                 onset_at=_ms_to_iso_1s(onset_ms),
                 score=round(normalize_score(max(1.0, raw_ratio), scale=4.0), 4),
-                deviation=f"burst={len(burst_hits)}/{burst_window_s}s pattern={pattern[:80]}",
-                observed=float(len(burst_hits)),
+                deviation=f"burst={best_count}/{burst_window_s}s base={base_rate_per_burst:.1f} pattern={pattern[:80]}",
+                observed=float(best_count),
                 baseline=round(base_rate_per_burst, 2),
                 evidence=EvidenceRef(
                     source="snapshot",
                     query_ref=f"{ref_base}#asset={asset_ref}&template={template_id}",
                     window_start_ms=burst_start,
-                    window_end_ms=end_ts,
+                    window_end_ms=burst_end,
                 ),
             )
         )

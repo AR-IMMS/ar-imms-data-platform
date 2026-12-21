@@ -339,3 +339,36 @@ def test_heavy_tailed_baseline_burst_inside_envelope_avoids_false_alarm() -> Non
     ]
     findings_ext, _ = score_snapshot_metrics(extreme_meso, macro, snapshot_id="snap-tail-ext")
     assert len(findings_ext) == 1
+
+
+def test_log_scorer_suppresses_chronic_steady_state_warnings_and_catches_new_burst() -> None:
+    from arimms_dp.logs.snapshot_scorer import score_snapshot_logs
+
+    logs: list[dict[str, object]] = []
+    # Service A emits chronic steady-state retry errors every minute for 6 minutes.
+    for minute in range(6):
+        for j in range(10):
+            logs.append(
+                {
+                    "ts_ms": _T0_MS + minute * 60_000 + j * 5_000,
+                    "asset_ref": "workload:svc-a",
+                    "severity": "ERROR",
+                    "body": f"RetryExec I/O exception connection refused attempt={j}",
+                }
+            )
+    # Service B is healthy for 4 minutes, then bursts 8 new errors in minute 5.
+    for j in range(8):
+        logs.append(
+            {
+                "ts_ms": _T0_MS + 5 * 60_000 + j * 4_000,
+                "asset_ref": "workload:svc-b",
+                "severity": "ERROR",
+                "body": f"DBPoolTimeout failed acquiring connection req={j}",
+            }
+        )
+
+    findings = score_snapshot_logs(logs, snapshot_id="snap-log-base")
+    assert len(findings) == 1
+    assert findings[0].asset_ref == "workload:svc-b"
+    assert findings[0].baseline == 0.0
+    assert findings[0].observed == 8.0

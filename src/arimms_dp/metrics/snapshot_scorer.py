@@ -17,13 +17,14 @@ from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
 
 SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
-    "version": "v1.3",
+    "version": "v1.4",
     "baseline": "macro_t_minus_24h_median_mad_iqr_std_tail",
     "fallback_baseline": "meso_first_25pct",
     "z_threshold": 3.5,
     "min_consecutive_breaches": 2,
     "tail_aware_min_samples": 30,
     "tail_quantile_divisor": 2.576,
+    "log_baseline_burst_multiplier": 2.0,
     "transforms": [
         {
             "op": "robust_zscore",
