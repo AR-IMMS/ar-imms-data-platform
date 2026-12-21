@@ -163,18 +163,21 @@ def test_real_format_fixtures_rcaeval_parquet_smd_and_loghub_exception(tmp_path:
     _, _, b_lh = _assert_snapshot_clean_and_runnable(store, lh_refs[0].manifest_uri, lh_refs[0].ground_truth_uri)
     assert len(b_lh.findings) >= 1
 
-    # 4. Sock Shop RE2 multimodal fixture (metrics.parquet + logs.parquet + inject_time.txt).
+    # 4. Sock Shop RE2 multimodal fixture (metrics.parquet + logs.parquet with chronic noisy service).
     ss_dir = tmp_path / "rcaeval_ss" / "re2ss_carts_cpu_1"
     ss_dir.mkdir(parents=True)
     (ss_dir / "inject_time.txt").write_text(str(inj_s), encoding="utf-8")
     carts_cpu = [12.0 + (0.2 if i % 2 == 0 else -0.2) if t < inj_s else 90.0 for i, t in enumerate(times)]
     pq.write_table(pa.table({"time": times, "carts_cpu": carts_cpu}), ss_dir / "metrics.parquet")
+    noise_ts = [inj_s - 290 + i * 2 for i in range(290)]  # steady-state warnings before & after inject
+    burst_ts = [inj_s + i * 5 for i in range(5)]
     pq.write_table(
         pa.table(
             {
-                "timestamp": [inj_s + i * 5 for i in range(5)],
-                "container_name": ["carts"] * 5,
-                "message": [f"ERROR request timeout connecting to carts-db req={i}" for i in range(5)],
+                "timestamp": noise_ts + burst_ts,
+                "container_name": ["queue-master"] * len(noise_ts) + ["carts"] * len(burst_ts),
+                "message": [f"RetryExec I/O exception connection retry seq={i}" for i in range(len(noise_ts))]
+                + [f"ERROR request timeout connecting to carts-db req={i}" for i in range(len(burst_ts))],
             }
         ),
         ss_dir / "logs.parquet",
@@ -186,3 +189,6 @@ def test_real_format_fixtures_rcaeval_parquet_smd_and_loghub_exception(tmp_path:
     assert snap_ss.asset_graph.graph_version == "rcaeval_sockshop-4edge-v1"
     assert "traces" in snap_ss.missing_sources and "logs" not in snap_ss.missing_sources
     assert {"metric", "log"} <= {f.signal_type for f in b_ss.findings}
+    # Chronic noisy queue-master warnings must be suppressed; carts must remain Rank #1!
+    assert all(f.asset_ref != "workload:queue-master" for f in b_ss.findings if f.signal_type == "log")
+    assert b_ss.rca_hypotheses[0]["root_asset_ref"] == "workload:carts"

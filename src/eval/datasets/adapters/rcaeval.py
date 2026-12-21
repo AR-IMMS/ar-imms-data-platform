@@ -174,9 +174,14 @@ def _load_parquet_logs(
     *,
     inject_s: float,
     known_services: set[str],
-    max_rows: int = 300,
+    max_per_service_phase: int = 60,
 ) -> list[dict[str, Any]]:
-    """Read optional RCAEval ``logs.parquet`` inside the micro horizon around ``inject_s``."""
+    """Read optional RCAEval ``logs.parquet`` with fair per-service pre/post sampling.
+
+    Applies one common stride per service across both ``pre`` (``[inject-300, inject)``)
+    and ``post`` (``[inject, inject+300]``) so chatty background services cannot starve
+    other services and the true ``post / pre`` burst ratio is preserved.
+    """
     if not log_path.exists():
         return []
     try:
@@ -192,16 +197,23 @@ def _load_parquet_logs(
     containers = tbl["container_name"].to_pylist()
     messages = tbl["message"].to_pylist()
 
-    out: list[dict[str, Any]] = []
+    pre_by_svc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    post_by_svc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    min_seen_s: float | None = None
+    max_seen_s: float | None = None
+
     for ts_raw, svc_raw, msg_raw in zip(timestamps, containers, messages):
         if ts_raw is None or msg_raw is None:
             continue
         ts_val = float(ts_raw)
-        # Normalize millisecond timestamps if present.
         if ts_val > 1e11:
             ts_val /= 1000.0
         if not (win_start <= ts_val <= win_end):
             continue
+        if min_seen_s is None or ts_val < min_seen_s:
+            min_seen_s = ts_val
+        if max_seen_s is None or ts_val > max_seen_s:
+            max_seen_s = ts_val
         svc = str(svc_raw or "").strip()
         if svc not in known_services:
             continue
@@ -209,19 +221,55 @@ def _load_parquet_logs(
         low = msg.lower()
         if not any(tok in low for tok in _LOG_ERR_TOKENS):
             continue
+        entry = {
+            "ts_ms": int(ts_val * 1000),
+            "asset_ref": f"workload:{svc}",
+            "node_id": svc,
+            "service": svc,
+            "severity": "error",
+            "body": msg[:500],
+            "trace_id": "",
+        }
+        if ts_val < inject_s:
+            pre_by_svc[svc].append(entry)
+        else:
+            post_by_svc[svc].append(entry)
+
+    out: list[dict[str, Any]] = []
+    all_svcs = sorted(set(pre_by_svc.keys()) | set(post_by_svc.keys()))
+    for svc in all_svcs:
+        pre_list = pre_by_svc.get(svc, [])
+        post_list = post_by_svc.get(svc, [])
+        # Common stride preserves exact post/pre rate ratio for each service.
+        stride = max(1, max(len(pre_list), len(post_list)) // max(1, max_per_service_phase))
+        out.extend(pre_list[::stride])
+        out.extend(post_list[::stride])
+
+    if out and min_seen_s is not None and max_seen_s is not None:
+        # Lightweight horizon anchors so pre-fault span is preserved even for brand-new templates.
         out.append(
             {
-                "ts_ms": int(ts_val * 1000),
-                "asset_ref": f"workload:{svc}",
-                "node_id": svc,
-                "service": svc,
-                "severity": "error",
-                "body": msg[:500],
+                "ts_ms": int(min_seen_s * 1000),
+                "asset_ref": "system:log-horizon",
+                "node_id": "log-horizon",
+                "service": "log-horizon",
+                "severity": "info",
+                "body": "horizon start anchor",
                 "trace_id": "",
             }
         )
-        if len(out) >= max_rows:
-            break
+        out.append(
+            {
+                "ts_ms": int(max_seen_s * 1000),
+                "asset_ref": "system:log-horizon",
+                "node_id": "log-horizon",
+                "service": "log-horizon",
+                "severity": "info",
+                "body": "horizon end anchor",
+                "trace_id": "",
+            }
+        )
+    out.sort(key=lambda r: r["ts_ms"])
     return out
 
 
