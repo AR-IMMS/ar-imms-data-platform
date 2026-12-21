@@ -195,12 +195,16 @@ async def test_subscribe_feedback_nats_uses_jetstream_durable_consumer_and_acks(
             self.data = data
             self.acked = False
             self.naked = False
+            self.termed = False
 
         async def ack(self) -> None:
             self.acked = True
 
         async def nak(self) -> None:
             self.naked = True
+
+        async def term(self) -> None:
+            self.termed = True
 
     class _FakeJS:
         async def stream_info(self, name: str) -> dict:
@@ -250,8 +254,21 @@ async def test_subscribe_feedback_nats_uses_jetstream_durable_consumer_and_acks(
         ).encode("utf-8")
     )
     await cb(good_msg)
-    assert good_msg.acked is True and good_msg.naked is False
+    assert good_msg.acked is True and good_msg.naked is False and good_msg.termed is False
 
     bad_msg = _FakeMsg(b"{invalid-json")
     await cb(bad_msg)
-    assert bad_msg.naked is True and bad_msg.acked is False
+    assert bad_msg.termed is True and bad_msg.naked is False and bad_msg.acked is False
+
+    orig_handle = consumer.handle_event
+
+    def _transient_boom(_payload):
+        raise RuntimeError("qdrant temporarily unreachable")
+
+    consumer.handle_event = _transient_boom  # type: ignore[method-assign]
+    try:
+        transient_msg = _FakeMsg(good_msg.data)
+        await cb(transient_msg)
+        assert transient_msg.naked is True and transient_msg.termed is False and transient_msg.acked is False
+    finally:
+        consumer.handle_event = orig_handle  # type: ignore[method-assign]

@@ -230,13 +230,27 @@ async def subscribe_feedback_nats(
             )
             if hasattr(msg, "ack"):
                 await msg.ack()
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+            # Permanent malformed payload: terminate so JetStream does not infinite-loop.
+            logger.error("Dropping malformed feedback payload on %s: %s", subject, exc)
+            if hasattr(msg, "term"):
+                try:
+                    await msg.term()
+                except Exception as term_exc:
+                    logger.warning("Failed to term malformed message on %s: %s", subject, term_exc)
+            elif hasattr(msg, "ack"):
+                try:
+                    await msg.ack()
+                except Exception as ack_exc:
+                    logger.warning("Failed to ack malformed message on %s: %s", subject, ack_exc)
         except Exception:
-            logger.exception("Failed to process feedback message on %s", subject)
+            # Transient error (e.g., Qdrant/network): nak for redelivery.
+            logger.exception("Transient failure processing feedback message on %s", subject)
             if hasattr(msg, "nak"):
                 try:
                     await msg.nak()
-                except Exception:
-                    pass
+                except Exception as nak_exc:
+                    logger.warning("Failed to nak message on %s: %s", subject, nak_exc)
 
     await js.subscribe(
         subject,
