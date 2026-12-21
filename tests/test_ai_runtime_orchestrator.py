@@ -191,3 +191,33 @@ def test_orchestrator_round2_expansion_is_hard_capped_at_two(tmp_path: Path) -> 
     assert counter.v2_calls == 1
     assert brief.snapshot_id == "snap-inc-orch-empty-v2"
     assert brief.status == "abstain"
+    assert brief.rag_abstained is True
+    assert brief.abstain_reason
+
+
+def test_brief_marks_rag_abstained_when_findings_exist_without_runbook() -> None:
+    from ai_runtime.brief_builder import build_incident_brief
+    from contracts.v1 import AnomalyFindingV1, EvidenceBundleV1, KnowledgeAnswerV1
+
+    req = InvestigationRequestV1(incident_id="inc-rag-miss", title="Unknown sensor drift")
+    ev = EvidenceBundleV1(
+        incident_id="inc-rag-miss",
+        snapshot_id="snap-rag-miss",
+        findings=[
+            AnomalyFindingV1(
+                asset_ref="asset:srv-01",
+                signal_type="metric",
+                signal_name="custom.flux",
+                onset_at="2026-12-20T10:00:05Z",
+                score=0.9,
+                causal_z=6.2,
+                deviation="z=6.20",
+            )
+        ],
+    )
+    know = KnowledgeAnswerV1(abstained=True, abstain_reason="No matching runbook found")
+    brief = build_incident_brief(req, ev, know, llm=_StubLLM())
+    assert brief.rag_abstained is True
+    assert brief.abstain_reason == "No matching runbook found"
+    assert brief.checklist == []
+    assert len(brief.timeline) == 1

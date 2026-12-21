@@ -85,6 +85,8 @@ def build_incident_brief(
             incident_id=req.incident_id,
             snapshot_id=snapshot_id,
             status="abstain",
+            rag_abstained=True,
+            abstain_reason=knowledge.abstain_reason or "No anomalies or matching runbooks found.",
             summary=req.summary or req.title or f"Insufficient evidence for {req.incident_id}.",
             hypotheses=[],
             timeline=[],
@@ -98,7 +100,7 @@ def build_incident_brief(
 
     # Attempt optional LLM synthesis; any failure degrades safely to deterministic arimms_dp output.
     summary = _deterministic_summary(req, evidence)
-    checklist = list(knowledge.action_checklist)
+    checklist = [] if knowledge.abstained else list(knowledge.action_checklist)
     worklog = summary
     status: str = "degraded"
 
@@ -132,6 +134,8 @@ def build_incident_brief(
         incident_id=req.incident_id,
         snapshot_id=snapshot_id,
         status=status,  # type: ignore[arg-type]
+        rag_abstained=bool(knowledge.abstained),
+        abstain_reason=knowledge.abstain_reason if knowledge.abstained else None,
         summary=summary,
         hypotheses=evidence.rca_hypotheses,
         timeline=evidence.findings,

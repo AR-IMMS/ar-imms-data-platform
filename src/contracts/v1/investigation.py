@@ -127,6 +127,14 @@ class IncidentBriefV1(VersionedModel):
         ...,
         description="Outcome quality status: ok (LLM+RAG), degraded (deterministic fallback), abstain (insufficient).",
     )
+    rag_abstained: bool = Field(
+        default=False,
+        description="True when Qdrant RAG found no matching runbook or verified incident case.",
+    )
+    abstain_reason: str | None = Field(
+        default=None,
+        description="Explicit reason when RAG or the overall brief abstained.",
+    )
     summary: str = Field(..., min_length=1)
     hypotheses: list[dict[str, Any]] = Field(default_factory=list)
     timeline: list[AnomalyFindingV1] = Field(default_factory=list)

@@ -80,6 +80,54 @@ def test_callback_payload_matches_core_submit_schema():
     }
     assert cb["cost"]["wall_clock_ms"] == 420
     assert cb["generated_at"].endswith("Z")
+    assert "onset_at" in cb and "timeline" in cb
+    assert cb["rag_abstained"] is False
+    assert cb["abstain_reason"] is None
+    assert cb["citations"][0]["doc_id"] == "rb-node-high-cpu-load"
+
+
+def test_callback_payload_preserves_onset_timeline_and_rag_abstained():
+    from contracts.v1 import AnomalyFindingV1
+
+    req = InvestigationRequestV1(
+        incident_id="inc-cb-2",
+        investigation_id="inv-cb-2",
+        asset_ref="asset:srv-01",
+    )
+    brief = IncidentBriefV1(
+        incident_id="inc-cb-2",
+        snapshot_id="snap-cb-2",
+        status="ok",
+        rag_abstained=True,
+        abstain_reason="No runbook met lexical threshold",
+        summary="Anomaly detected without matching runbook.",
+        timeline=[
+            AnomalyFindingV1(
+                asset_ref="asset:srv-01",
+                signal_type="metric",
+                signal_name="cpu.util",
+                onset_at="2026-12-20T10:01:00Z",
+                score=0.85,
+                causal_z=5.1,
+                deviation="z=5.10",
+            ),
+            AnomalyFindingV1(
+                asset_ref="asset:srv-01",
+                signal_type="log",
+                signal_name="drain:abc123",
+                onset_at="2026-12-20T10:00:12Z",
+                score=0.72,
+                deviation="burst=5/60s",
+            ),
+        ],
+        citations=[{"doc_id": "rb-1", "title": "CPU", "source_uri": "docs/rb-1.md", "score": 0.91}],
+    )
+    cb = to_core_investigation_callback(req, brief, model="gemini-2.5-flash", wall_clock_ms=100)
+    assert cb["onset_at"] == "2026-12-20T10:00:12Z"
+    assert len(cb["timeline"]) == 2
+    assert cb["rag_abstained"] is True
+    assert cb["abstain_reason"] == "No runbook met lexical threshold"
+    assert cb["citations"][0]["doc_id"] == "rb-1"
 
 
 def test_dispatch_token_guard_and_async_202_callback(monkeypatch):

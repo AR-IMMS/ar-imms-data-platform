@@ -119,12 +119,39 @@ def to_core_investigation_callback(
     graph_version = req.graph_version or (
         str(req.topology.get("graph_version")) if req.topology.get("graph_version") else None
     )
+    onset_at = min((f.onset_at for f in brief.timeline if f.onset_at), default=None)
+    timeline = [
+        {
+            "asset_ref": f.asset_ref[:256],
+            "signal_type": f.signal_type,
+            "signal_name": f.signal_name[:200],
+            "onset_at": f.onset_at,
+            "score": float(f.score),
+            "deviation": f.deviation[:500],
+        }
+        for f in brief.timeline[:50]
+    ]
+    citations = [
+        {
+            "doc_id": str(c.get("doc_id") or "")[:256],
+            "title": str(c.get("title") or "")[:300] or None,
+            "source_uri": str(c.get("source_uri") or "")[:512] or None,
+            "score": float(c["score"]) if c.get("score") is not None else None,
+        }
+        for c in brief.citations[:20]
+        if str(c.get("doc_id") or "").strip()
+    ]
     return {
         "investigation_id": req.investigation_id or f"inv-{req.incident_id}",
         "model": model[:200],
         "graph_version": graph_version[:128] if graph_version else None,
         "status": brief.status,
         "snapshot_id": brief.snapshot_id[:200] if brief.snapshot_id else None,
+        "onset_at": onset_at,
+        "timeline": timeline,
+        "rag_abstained": bool(brief.rag_abstained),
+        "abstain_reason": brief.abstain_reason[:500] if brief.abstain_reason else None,
+        "citations": citations,
         "summary": brief.summary[:4000] if brief.summary else None,
         "worklog_draft": brief.worklog_draft[:8000] if brief.worklog_draft else None,
         "release_id": brief.release_id[:200] if brief.release_id else None,
