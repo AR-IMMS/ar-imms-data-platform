@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from contracts.common import EvidenceRef
 from contracts.v1 import (
@@ -316,7 +319,8 @@ class SnapshotBuilder:
             payload = encode_parquet_bytes([r.to_dict() for r in rows], METRICS_SNAPSHOT_SCHEMA)
             self.store.write_atomic(rel_path, payload)
             return rel_path
-        except Exception:
+        except Exception as exc:
+            logger.warning("Snapshot capture failed for %s: %s: %s", label, type(exc).__name__, exc)
             missing_sources.append(label)
             return None
 
@@ -340,7 +344,8 @@ class SnapshotBuilder:
             payload = encode_parquet_bytes([r.to_dict() for r in rows], LOGS_SNAPSHOT_SCHEMA)
             self.store.write_atomic(rel_path, payload)
             return rel_path
-        except Exception:
+        except Exception as exc:
+            logger.warning("Snapshot capture failed for logs_micro: %s: %s", type(exc).__name__, exc)
             missing_sources.append("logs_micro")
             return None
 
@@ -364,7 +369,8 @@ class SnapshotBuilder:
             payload = encode_parquet_bytes([r.to_dict() for r in rows], TRACES_SNAPSHOT_SCHEMA)
             self.store.write_atomic(rel_path, payload)
             return rel_path
-        except Exception:
+        except Exception as exc:
+            logger.warning("Snapshot capture failed for traces_micro: %s: %s", type(exc).__name__, exc)
             missing_sources.append("traces_micro")
             return None
 
@@ -386,6 +392,7 @@ class SnapshotBuilder:
             body = "\n".join(json.dumps(r.to_dict(), sort_keys=True) for r in rows) + "\n"
             self.store.write_atomic(rel_path, body.encode("utf-8"))
             return rel_path
-        except Exception:
+        except Exception as exc:
+            logger.warning("Snapshot capture failed for change_events_meso: %s: %s", type(exc).__name__, exc)
             missing_sources.append("change_events_meso")
             return None

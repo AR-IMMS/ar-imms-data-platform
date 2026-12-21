@@ -60,7 +60,7 @@ class LogEntryRow:
 
 @dataclass(frozen=True)
 class TraceSpanRow:
-    """Trace summary fetched for the micro horizon (optional for infra-only nodes)."""
+    """Trace span fetched for the micro horizon (optional for infra-only nodes)."""
 
     trace_id: str
     asset_ref: str
@@ -69,15 +69,21 @@ class TraceSpanRow:
     duration_ms: float
     status_code: str
     http_status: int = 0
+    span_id: str = ""
+    parent_span_id: str = ""
+    self_duration_ms: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to a PyArrow-ready row dict."""
+        """Convert to a PyArrow-ready row dict matching TRACES_SNAPSHOT_SCHEMA."""
         return {
             "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id,
             "asset_ref": self.asset_ref,
             "service": self.service,
             "start_ts_ms": self.start_ts_ms,
             "duration_ms": float(self.duration_ms),
+            "self_duration_ms": float(self.self_duration_ms) if self.self_duration_ms is not None else None,
             "status_code": self.status_code,
             "http_status": int(self.http_status),
         }

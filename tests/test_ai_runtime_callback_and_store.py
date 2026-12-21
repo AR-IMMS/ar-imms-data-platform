@@ -120,6 +120,20 @@ def test_dispatch_token_guard_and_async_202_callback(monkeypatch):
     assert delivered[0][1]["status"] in {"ok", "degraded", "abstain"}
 
 
+def test_dispatch_token_fails_closed_unless_explicit_dev_opt_in(monkeypatch):
+    monkeypatch.delenv("SRE_AGENT_DISPATCH_TOKEN", raising=False)
+    monkeypatch.delenv("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", raising=False)
+    client = TestClient(create_app())
+
+    r_closed = client.post("/v1/investigations", json={"incident_id": "inc-closed"})
+    assert r_closed.status_code == 503
+
+    monkeypatch.setenv("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", "true")
+    r_dev = client.post("/v1/investigations", json={"incident_id": "inc-dev"})
+    assert r_dev.status_code == 200
+    assert r_dev.json()["incident_id"] == "inc-dev"
+
+
 def test_snapshot_provider_selects_r2_store_or_local_fs(monkeypatch, tmp_path):
     monkeypatch.delenv("SNAPSHOT_STORE_MODE", raising=False)
     monkeypatch.delenv("R2_ENDPOINT", raising=False)

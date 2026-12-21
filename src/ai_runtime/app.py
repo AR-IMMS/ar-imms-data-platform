@@ -32,7 +32,18 @@ logger = logging.getLogger(__name__)
 def _verify_dispatch_token(authorization: str | None) -> None:
     expected = os.environ.get("SRE_AGENT_DISPATCH_TOKEN", "").strip()
     if not expected:
-        return
+        allow_dev = os.environ.get("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if allow_dev:
+            logger.warning("Dispatch auth bypassed via SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV")
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="Dispatch authentication token not configured (fail-closed)",
+        )
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer dispatch token")
     provided = authorization.split(" ", 1)[1].strip()

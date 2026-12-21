@@ -280,3 +280,146 @@ def test_lgtm_readonly_http_clients_parse_responses() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tempo_otlp_span_tree_loki_backward_severity_and_builder_logs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    seen_loki_query: list[str] = []
+
+    class _DetailHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body: dict[str, Any]
+            if self.path.startswith("/loki/api/v1/query_range"):
+                seen_loki_query.append(self.path)
+                body = {
+                    "status": "success",
+                    "data": {
+                        "result": [
+                            {
+                                "stream": {"node_id": "node-01", "service_name": "api"},
+                                "values": [
+                                    ["1700000020000000000", "Unhandled exception: connection timeout"],
+                                    ["1700000010000000000", "request started normally"],
+                                    ["1700000030000000000", "FATAL panic shutting down"],
+                                ],
+                            }
+                        ]
+                    },
+                }
+            elif self.path.startswith("/api/search"):
+                body = {
+                    "traces": [
+                        {
+                            "traceID": "t-tree-1",
+                            "rootServiceName": "frontend",
+                            "startTimeUnixNano": 1_700_000_000_000_000_000,
+                            "durationMs": 320.0,
+                            "status": "STATUS_CODE_ERROR",
+                        }
+                    ]
+                }
+            elif self.path == "/api/traces/t-tree-1":
+                body = {
+                    "batches": [
+                        {
+                            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "frontend"}}]},
+                            "scopeSpans": [
+                                {
+                                    "spans": [
+                                        {
+                                            "traceId": "t-tree-1",
+                                            "spanId": "sp-root",
+                                            "parentSpanId": "",
+                                            "startTimeUnixNano": "1700000000000000000",
+                                            "endTimeUnixNano": "1700000000320000000",
+                                            "status": {"code": 1},
+                                        }
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},
+                            "scopeSpans": [
+                                {
+                                    "spans": [
+                                        {
+                                            "traceId": "t-tree-1",
+                                            "spanId": "sp-child",
+                                            "parentSpanId": "sp-root",
+                                            "startTimeUnixNano": "1700000000010000000",
+                                            "endTimeUnixNano": "1700000000310000000",
+                                            "status": {"code": 2},
+                                            "attributes": [{"key": "http.response.status_code", "value": {"intValue": "503"}}],
+                                        }
+                                    ]
+                                }
+                            ],
+                        },
+                    ]
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = HTTPServer(("127.0.0.1", 0), _DetailHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        nodes = [
+            AssetGraphNodeV1(
+                ref="workload:frontend",
+                kind="workload",
+                id="frontend",
+                name="frontend",
+                labels={"node_id": "node-01", "service_name": "frontend"},
+            ),
+            AssetGraphNodeV1(
+                ref="workload:checkout",
+                kind="workload",
+                id="checkout",
+                name="checkout",
+                labels={"service_name": "checkout"},
+            ),
+        ]
+        win = HorizonWindowV1(start_ms=1_699_999_900_000, end_ms=1_700_000_100_000, step_s=15)
+
+        l_rows, _ = LokiReadOnlyClient(base).fetch_logs(nodes, win)
+        assert any("direction=backward" in q for q in seen_loki_query)
+        assert [r.ts_ms for r in l_rows] == sorted(r.ts_ms for r in l_rows)
+        assert [r.severity for r in l_rows] == ["INFO", "ERROR", "FATAL"]
+
+        t_rows, _ = TempoReadOnlyClient(base).fetch_traces(nodes, win)
+        assert len(t_rows) == 2
+        by_span = {r.span_id: r for r in t_rows}
+        assert by_span["sp-root"].self_duration_ms == pytest.approx(20.0)
+        assert by_span["sp-child"].parent_span_id == "sp-root"
+        assert by_span["sp-child"].self_duration_ms == pytest.approx(300.0)
+        assert by_span["sp-child"].status_code == "STATUS_CODE_ERROR"
+        assert by_span["sp-child"].http_status == 503
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Verify SnapshotBuilder logs warnings instead of silently swallowing exceptions.
+    store = LocalFSStore(tmp_path)
+    builder = SnapshotBuilder(store, traces_client=_FailingTraces())
+    req = InvestigationRequestV1(
+        incident_id="inc-warn-log",
+        alerts=[{"starts_at": "2026-12-20T10:02:00Z"}],
+        assets=[{"asset_ref": "asset:srv-01", "type_code": "SERVER", "name": "Srv 1"}],
+    )
+    with caplog.at_level("WARNING", logger="snapshot_builder.builder"):
+        builder.build_v1(req)
+    assert any("traces_micro" in rec.message and "tempo unavailable" in rec.message for rec in caplog.records)
