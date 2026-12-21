@@ -17,12 +17,17 @@ from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
 
 SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
-    "version": "v1.1",
-    "baseline": "macro_t_minus_24h_median_mad",
+    "version": "v1.2",
+    "baseline": "macro_t_minus_24h_median_mad_iqr_std",
     "fallback_baseline": "meso_first_25pct",
     "z_threshold": 3.5,
+    "min_consecutive_breaches": 2,
     "transforms": [
-        {"op": "robust_zscore", "scale_floor": 1e-3},
+        {
+            "op": "robust_zscore",
+            "dispersion_estimators": ["mad", "iqr", "0.75_std"],
+            "scale_floor": 1e-3,
+        },
         {"op": "causal_ewma_slope", "alpha": 0.3, "window_steps": 4, "drift_z_threshold": 2.5},
     ],
 }
@@ -45,8 +50,14 @@ def score_snapshot_metrics(
     snapshot_id: str,
     artifact_uri: str | None = None,
     z_threshold: float = 3.5,
+    min_consecutive_breaches: int = 2,
 ) -> tuple[list[AnomalyFindingV1], list[str]]:
     """Detect metric deviations against the T-24h macro baseline.
+
+    Uses a multi-estimator dispersion floor (``max(1.4826 * MAD, IQR / 1.349, 0.75 * std, 1e-3)``)
+    so quantized/piecewise-flat baselines with ``MAD == 0`` do not explode Z-scores, and
+    requires ``min_consecutive_breaches`` consecutive breaching samples to suppress
+    isolated single-point noise.
 
     Falls back to the earliest 25% of ``meso_rows`` when ``macro_rows`` lacks a
     matching series, recording a note so callers know baseline contamination is possible.
@@ -57,6 +68,7 @@ def score_snapshot_metrics(
         snapshot_id: Owning snapshot identifier.
         artifact_uri: URI to the meso metrics Parquet artifact for ``EvidenceRef``.
         z_threshold: Minimum robust Z-score to emit an anomaly finding.
+        min_consecutive_breaches: Consecutive breaching samples required (clamped to 1 for 1-point series).
 
     Returns:
         Tuple of ``(findings, notes)``.
@@ -91,18 +103,28 @@ def score_snapshot_metrics(
         arr = np.asarray(baseline_vals, dtype=np.float64)
         median = float(np.median(arr))
         mad = float(np.median(np.abs(arr - median)))
-        # Floor avoids dividing by zero on nearly flat healthy metrics.
-        scale = max(1.4826 * mad, 1e-3)
+        sigma_mad = 1.4826 * mad
+        q75, q25 = np.percentile(arr, [75, 25])
+        sigma_iqr = float(q75 - q25) / 1.349
+        sigma_std = float(np.std(arr))
+        # Multi-estimator floor prevents scale collapse when MAD == 0 on piecewise-flat metrics.
+        scale = max(sigma_mad, sigma_iqr, 0.75 * sigma_std, 1e-3)
 
         arr_meso = np.asarray([v for _, v in series], dtype=np.float64)
         slopes = causal_ewma_slope(arr_meso, alpha=0.3, window_steps=4)
         finite_slopes = slopes[np.isfinite(slopes)]
         peak_slope = float(np.max(np.abs(finite_slopes))) if finite_slopes.size > 0 else 0.0
 
+        req_consecutive = 1 if len(series) <= 1 else max(1, int(min_consecutive_breaches))
         first_breach_ts: int | None = None
         peak_z = 0.0
         peak_val = median
         breach_reason = "z"
+        run_len = 0
+        run_start_ts: int | None = None
+        run_start_reason = "z"
+        run_peak_z = 0.0
+        run_peak_val = median
         for idx, (ts_ms, val) in enumerate(series):
             z = abs(val - median) / scale
             slope_val = slopes[idx]
@@ -112,12 +134,28 @@ def score_snapshot_metrics(
                 and z >= 2.5
             )
             if z >= z_threshold or is_drift:
-                if first_breach_ts is None:
-                    first_breach_ts = ts_ms
-                    breach_reason = "z" if z >= z_threshold else "ewma_slope"
-                if z > peak_z:
-                    peak_z = z
-                    peak_val = val
+                reason = "z" if z >= z_threshold else "ewma_slope"
+                if run_len == 0:
+                    run_start_ts = ts_ms
+                    run_start_reason = reason
+                    run_peak_z = z
+                    run_peak_val = val
+                elif z > run_peak_z:
+                    run_peak_z = z
+                    run_peak_val = val
+                run_len += 1
+                if run_len >= req_consecutive:
+                    if first_breach_ts is None:
+                        first_breach_ts = run_start_ts
+                        breach_reason = run_start_reason
+                    if run_peak_z > peak_z:
+                        peak_z = run_peak_z
+                        peak_val = run_peak_val
+            else:
+                run_len = 0
+                run_start_ts = None
+                run_peak_z = 0.0
+                run_peak_val = median
 
         if first_breach_ts is None:
             continue

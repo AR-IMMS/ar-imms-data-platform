@@ -164,3 +164,69 @@ def test_full_snapshot_pipeline_ranks_uninstrumented_cooling_ancestor(tmp_path: 
     assert "asset:crac-01:metrics" in bundle.not_applicable
     assert "rack:r1:metrics" in bundle.not_applicable
     assert "asset:crac-01:metrics" not in bundle.missing_data
+
+
+def test_mad_zero_piecewise_flat_baseline_avoids_false_alarm() -> None:
+    # Quantized baseline where 70% of points sit at 0.17 -> MAD == 0.0, std > 0.
+    macro_vals = [0.17] * 14 + [0.40] * 6
+    macro = [
+        {
+            "ts_ms": _T0_MS - 86_400_000 + i * 60_000,
+            "asset_ref": "asset:srv-flat-01",
+            "metric_name": "queue_ratio",
+            "value": v,
+        }
+        for i, v in enumerate(macro_vals)
+    ]
+    meso_vals = [0.22, 0.25, 0.31, 0.24, 0.27, 0.23, 0.29, 0.26]
+    meso = [
+        {
+            "ts_ms": _T0_MS + i * 60_000,
+            "asset_ref": "asset:srv-flat-01",
+            "metric_name": "queue_ratio",
+            "value": v,
+        }
+        for i, v in enumerate(meso_vals)
+    ]
+    findings, notes = score_snapshot_metrics(meso, macro, snapshot_id="snap-mad0")
+    assert notes == []
+    assert findings == []
+
+
+def test_single_sample_spike_filtered_by_consecutive_persistence() -> None:
+    macro = [
+        {
+            "ts_ms": _T0_MS - 86_400_000 + i * 60_000,
+            "asset_ref": "asset:srv-spike-01",
+            "metric_name": "latency_ms",
+            "value": 10.0 + (0.1 if i % 2 == 0 else -0.1),
+        }
+        for i in range(20)
+    ]
+    single_spike = [
+        {
+            "ts_ms": _T0_MS + i * 60_000,
+            "asset_ref": "asset:srv-spike-01",
+            "metric_name": "latency_ms",
+            "value": 25.0 if i == 5 else 10.0,
+        }
+        for i in range(12)
+    ]
+    findings_single, _ = score_snapshot_metrics(single_spike, macro, snapshot_id="snap-spike-1")
+    assert findings_single == []
+
+    sustained_spike = [
+        {
+            "ts_ms": _T0_MS + i * 60_000,
+            "asset_ref": "asset:srv-spike-01",
+            "metric_name": "latency_ms",
+            "value": 25.0 if i in (5, 6) else 10.0,
+        }
+        for i in range(12)
+    ]
+    findings_sustained, _ = score_snapshot_metrics(sustained_spike, macro, snapshot_id="snap-spike-2")
+    assert len(findings_sustained) == 1
+    expected_onset = datetime.fromtimestamp((_T0_MS + 5 * 60_000) / 1000.0, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    assert findings_sustained[0].onset_at == expected_onset
