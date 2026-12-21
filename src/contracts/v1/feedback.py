@@ -32,5 +32,13 @@ class OperatorFeedbackV1(VersionedModel):
         default=False,
         description="Only True allows promotion into Qdrant incident_cases.",
     )
+    asset_type: str | None = Field(
+        default=None,
+        description="Resolved asset type (NODE, WORKLOAD, COOLING, RACK, SERVER).",
+    )
+    service: str | None = Field(
+        default=None,
+        description="Optional affected service label matching retriever metadata filter.",
+    )
     notes: str | None = None
     submitted_at: str = Field(..., min_length=1, description="ISO-8601 UTC submission timestamp.")

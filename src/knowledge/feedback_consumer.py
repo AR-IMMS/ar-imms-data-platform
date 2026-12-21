@@ -147,10 +147,15 @@ class FeedbackFlywheelConsumer:
             )
 
         resolved_ctx = self.context_resolver(feedback.incident_id) if self.context_resolver else {}
+        resolved_asset_type = (
+            str(resolved_ctx.get("asset_type") or feedback.asset_type or asset_type).strip()
+            or "SERVER"
+        )
+        resolved_service = resolved_ctx.get("service") or feedback.service or service
         case = IncidentCaseV1(
             incident_id=feedback.incident_id,
-            asset_type=str(resolved_ctx.get("asset_type") or asset_type),
-            service=resolved_ctx.get("service", service),
+            asset_type=resolved_asset_type,
+            service=resolved_service,
             rack_zone=resolved_ctx.get("rack_zone", rack_zone),
             env=str(resolved_ctx.get("env") or env),
             symptoms_summary=str(
@@ -192,14 +197,25 @@ async def subscribe_feedback_nats(
     *,
     subject: str = FEEDBACK_NATS_SUBJECT,
     queue_group: str = "arimms-feedback-flywheel",
+    durable_name: str = "arimms-feedback-flywheel",
+    stream_name: str = "INCIDENT_EVENTS",
 ) -> Any:
-    """Subscribe to ``incidents.feedback.submitted.v1`` on NATS using lazy import.
+    """Subscribe to ``incidents.feedback.submitted.v1`` via NATS JetStream durable consumer.
 
-    Returns the active NATS client so the caller controls shutdown lifecycle.
+    Ensures feedback events are retained across ``sre-agent`` restarts and acknowledged
+    explicitly after Qdrant indexing or rejection. Returns the active NATS client.
     """
     import nats  # type: ignore[import-not-found]
 
     nc = await nats.connect(servers=[nats_url])
+    js = nc.jetstream()
+    try:
+        await js.stream_info(stream_name)
+    except Exception:
+        try:
+            await js.add_stream(name=stream_name, subjects=[subject])
+        except Exception as exc:
+            logger.debug("JetStream stream ensure skipped for %s: %s", stream_name, exc)
 
     async def _on_message(msg: Any) -> None:
         try:
@@ -212,8 +228,22 @@ async def subscribe_feedback_nats(
                 outcome.indexed,
                 outcome.reason,
             )
+            if hasattr(msg, "ack"):
+                await msg.ack()
         except Exception:
             logger.exception("Failed to process feedback message on %s", subject)
+            if hasattr(msg, "nak"):
+                try:
+                    await msg.nak()
+                except Exception:
+                    pass
 
-    await nc.subscribe(subject, queue=queue_group, cb=_on_message)
+    await js.subscribe(
+        subject,
+        stream=stream_name,
+        durable=durable_name,
+        queue=queue_group,
+        manual_ack=True,
+        cb=_on_message,
+    )
     return nc

@@ -28,7 +28,12 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 indexer=KnowledgeIndexer(qdrant_url=qdrant_url),
                 collection=os.environ.get("QDRANT_INCIDENTS_COLLECTION", "incident_cases"),
             )
-            nc = await subscribe_feedback_nats(nats_url, consumer)
+            nc = await subscribe_feedback_nats(
+                nats_url,
+                consumer,
+                durable_name=os.environ.get("NATS_FEEDBACK_DURABLE", "arimms-feedback-flywheel"),
+                stream_name=os.environ.get("NATS_INCIDENT_STREAM", "INCIDENT_EVENTS"),
+            )
             logger.info("Subscribed NATS feedback flywheel on %s", nats_url)
         except Exception as exc:
             logger.warning("NATS feedback subscriber disabled (connect failed): %s", exc)

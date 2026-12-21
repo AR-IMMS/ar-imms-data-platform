@@ -143,3 +143,115 @@ def test_verified_false_positive_and_missing_root_cause_are_not_indexed():
 def test_parse_feedback_event_rejects_non_dict():
     with pytest.raises(ValueError):
         parse_feedback_event("not-a-dict")  # type: ignore[arg-type]
+
+
+def test_verified_feedback_honors_event_asset_type_and_service_for_retrieval():
+    """Core-backend events with asset_type=NODE must be searchable under NODE (not SERVER)."""
+    consumer, _, retriever, _ = _make_consumer()
+    outcome = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-node-1",
+                "investigation_id": "inv-node-1",
+                "label": "accurate",
+                "asset_type": "NODE",
+                "service": "api",
+                "confirmed_root_cause": "Worker pool exhaustion on edge node",
+                "effective_steps": ["Drain connection queue", "Restart api worker"],
+                "verified_by_engineer": True,
+                "notes": "Timeout burst on edge API",
+                "submitted_at": "2026-12-21T03:00:00Z",
+            }
+        )
+    )
+    assert outcome.indexed is True
+    assert outcome.case is not None
+    assert outcome.case.asset_type == "NODE"
+    assert outcome.case.service == "api"
+
+    hits = retriever.search(
+        query="worker pool exhaustion edge api",
+        collection="incident_cases",
+        asset_type="NODE",
+        service="api",
+        limit=3,
+    )
+    assert len(hits) == 1
+    assert hits[0]["incident_id"] == "inc-node-1"
+
+
+@pytest.mark.asyncio
+async def test_subscribe_feedback_nats_uses_jetstream_durable_consumer_and_acks(monkeypatch):
+    import json
+    import sys
+    import types
+
+    from knowledge.feedback_consumer import subscribe_feedback_nats
+
+    captured: dict = {}
+
+    class _FakeMsg:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.acked = False
+            self.naked = False
+
+        async def ack(self) -> None:
+            self.acked = True
+
+        async def nak(self) -> None:
+            self.naked = True
+
+    class _FakeJS:
+        async def stream_info(self, name: str) -> dict:
+            captured["stream_info"] = name
+            return {"name": name}
+
+        async def subscribe(self, subject: str, **kwargs) -> None:
+            captured["subject"] = subject
+            captured["kwargs"] = kwargs
+
+    class _FakeNC:
+        def jetstream(self) -> _FakeJS:
+            return _FakeJS()
+
+    async def _fake_connect(servers):
+        captured["servers"] = servers
+        return _FakeNC()
+
+    fake_nats = types.SimpleNamespace(connect=_fake_connect)
+    monkeypatch.setitem(sys.modules, "nats", fake_nats)
+
+    consumer, _, _, _ = _make_consumer()
+    await subscribe_feedback_nats(
+        "nats://127.0.0.1:4222",
+        consumer,
+        durable_name="durable-fb",
+        stream_name="INCIDENT_EVENTS",
+    )
+
+    assert captured["kwargs"]["stream"] == "INCIDENT_EVENTS"
+    assert captured["kwargs"]["durable"] == "durable-fb"
+    assert captured["kwargs"]["manual_ack"] is True
+
+    cb = captured["kwargs"]["cb"]
+    good_msg = _FakeMsg(
+        json.dumps(
+            _envelope(
+                {
+                    "incident_id": "inc-js-1",
+                    "label": "accurate",
+                    "asset_type": "NODE",
+                    "confirmed_root_cause": "Disk full",
+                    "verified_by_engineer": True,
+                    "submitted_at": "2026-12-21T03:05:00Z",
+                }
+            )
+        ).encode("utf-8")
+    )
+    await cb(good_msg)
+    assert good_msg.acked is True and good_msg.naked is False
+
+    bad_msg = _FakeMsg(b"{invalid-json")
+    await cb(bad_msg)
+    assert bad_msg.naked is True and bad_msg.acked is False
