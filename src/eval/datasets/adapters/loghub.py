@@ -51,7 +51,11 @@ def load_loghub_subset(
             if not line.strip():
                 continue
             upper = line.upper()
-            severity = "error" if ("ERROR" in upper or "FATAL" in upper or "FAIL" in upper) else "info"
+            severity = (
+                "error"
+                if any(k in upper for k in ("ERROR", "FATAL", "FAIL", "EXCEPTION"))
+                else "info"
+            )
             logs_rows.append(
                 {
                     "ts_ms": _BASE_TS_MS + i * 1000,

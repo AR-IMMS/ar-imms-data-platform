@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import csv
 import math
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+import pyarrow.parquet as pq
 
 from contracts.v1 import GoldenCaseGroundTruthV1
 from eval.datasets.adapters.common import (
@@ -45,6 +48,124 @@ def _build_rcaeval_graph(enrichment: dict[str, Any]):
     )
 
 
+def _parse_rcaeval_dir_label(dir_name: str) -> tuple[str, str]:
+    """Extract ``(service, fault_type)`` from ``re1ob_<svc>_<fault>_<run>`` or ``<svc>_<fault>``."""
+    parts = dir_name.split("_")
+    if len(parts) >= 4 and (parts[0].startswith("re1") or parts[0].startswith("re2") or parts[0].startswith("re3")):
+        return parts[1], parts[2]
+    if "_" in dir_name:
+        svc, fault = dir_name.split("_", 1)
+        return svc, fault
+    return dir_name, "cpu"
+
+
+def _expected_runbook_for_fault(fault_type: str) -> str:
+    ft = fault_type.lower()
+    if "cpu" in ft:
+        return "rb-node-high-cpu-load"
+    if "mem" in ft:
+        return "rb-container-oom-killed"
+    if "disk" in ft:
+        return "rb-disk-pressure"
+    return "rb-service-latency-error-spike"
+
+
+def _load_parquet_case(
+    pq_path: Path,
+    *,
+    known_services: set[str],
+    step_s: int = 15,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Read a Hugging Face RCAEval ``metrics.parquet`` and bucket into 15s Macro/Meso rows."""
+    tbl = pq.read_table(pq_path)
+    cols = tbl.column_names
+    if "time" not in cols or tbl.num_rows == 0:
+        return [], [], _BASE_TS_MS
+
+    times_raw = tbl["time"].to_pylist()
+    times = [float(t) for t in times_raw if t is not None and math.isfinite(float(t))]
+    if not times:
+        return [], [], _BASE_TS_MS
+
+    inj_path = pq_path.parent / "inject_time.txt"
+    if inj_path.exists():
+        try:
+            inject_s = float(inj_path.read_text(encoding="utf-8").strip())
+        except ValueError:
+            inject_s = times[len(times) // 2]
+    else:
+        inject_s = times[len(times) // 2]
+
+    macro_start_s = inject_s - 1800.0
+    macro_end_s = inject_s - 120.0
+    meso_start_s = inject_s - 120.0
+    meso_end_s = inject_s + 600.0
+
+    # Map known <service>_<metric> columns strictly against topology config.
+    mapped_cols: list[tuple[str, str, list[Any]]] = []
+    for col in cols:
+        if col == "time" or "_" not in col:
+            continue
+        col_svc = col.split("_", 1)[0]
+        if col_svc not in known_services:
+            continue
+        mapped_cols.append((col, col_svc, tbl[col].to_pylist()))
+
+    macro_buckets: dict[tuple[int, str, str], list[float]] = defaultdict(list)
+    meso_buckets: dict[tuple[int, str, str], list[float]] = defaultdict(list)
+
+    for row_idx, t_raw in enumerate(times_raw):
+        if t_raw is None:
+            continue
+        t_s = float(t_raw)
+        if not math.isfinite(t_s):
+            continue
+        if macro_start_s <= t_s < macro_end_s:
+            target = macro_buckets
+        elif meso_start_s <= t_s <= meso_end_s:
+            target = meso_buckets
+        else:
+            continue
+        bucket_s = (int(t_s) // step_s) * step_s
+        for col, col_svc, values in mapped_cols:
+            v_raw = values[row_idx]
+            if v_raw is None:
+                continue
+            try:
+                val = float(v_raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                target[(bucket_s, col_svc, col)].append(val)
+
+    macro_rows: list[dict[str, Any]] = []
+    for (bucket_s, col_svc, col), vals in sorted(macro_buckets.items()):
+        macro_rows.append(
+            {
+                "ts_ms": bucket_s * 1000 - _DAY_MS,
+                "asset_ref": f"workload:{col_svc}",
+                "node_id": col_svc,
+                "metric_name": col,
+                "value": sum(vals) / len(vals),
+                "labels_json": "{}",
+            }
+        )
+
+    meso_rows: list[dict[str, Any]] = []
+    for (bucket_s, col_svc, col), vals in sorted(meso_buckets.items()):
+        meso_rows.append(
+            {
+                "ts_ms": bucket_s * 1000,
+                "asset_ref": f"workload:{col_svc}",
+                "node_id": col_svc,
+                "metric_name": col,
+                "value": sum(vals) / len(vals),
+                "labels_json": "{}",
+            }
+        )
+    return meso_rows, macro_rows, int(inject_s * 1000)
+
+
 def load_rcaeval_subset(
     store: Store,
     root_dir: Path | None = None,
@@ -52,22 +173,58 @@ def load_rcaeval_subset(
     max_cases: int = 35,
     enrichment_path: Path | None = None,
 ) -> list[GoldenCaseRef]:
-    """Ingest up to ``max_cases`` RCAEval CSV fault directories into golden snapshots.
+    """Ingest up to ``max_cases`` RCAEval Parquet or CSV fault directories into golden snapshots.
 
     When ``root_dir`` is omitted or missing, builds a compact representative 3-case
     subset fixture so offline CI and smoke tests stay deterministic and zero-download.
     """
     enrichment = load_topology_enrichment(enrichment_path)
+    known_services = set(enrichment["datasets"]["rcaeval"]["services"].keys())
     graph = _build_rcaeval_graph(enrichment)
     refs: list[GoldenCaseRef] = []
 
     if root_dir is not None and root_dir.exists():
+        pq_paths = sorted(root_dir.rglob("metrics.parquet"))[: max(1, max_cases)]
+        for idx, pq_path in enumerate(pq_paths, start=1):
+            case_name = pq_path.parent.name
+            svc_name, fault_type = _parse_rcaeval_dir_label(case_name)
+            meso_rows, macro_rows, inject_ms = _load_parquet_case(
+                pq_path, known_services=known_services
+            )
+            if not meso_rows:
+                continue
+            t_start = inject_ms - 120_000
+            snap_id = f"snap-rcaeval-{idx:03d}"
+            gt = GoldenCaseGroundTruthV1(
+                snapshot_id=snap_id,
+                is_normal_case=False,
+                fault_type=fault_type,
+                t_inject_ms=inject_ms,
+                root_cause_asset_ref=f"workload:{svc_name}",
+                affected_asset_refs=[f"workload:{svc_name}"],
+                expected_runbook_ids=[_expected_runbook_for_fault(fault_type)],
+            )
+            refs.append(
+                write_golden_snapshot(
+                    store,
+                    dataset="rcaeval",
+                    snapshot_id=snap_id,
+                    incident_id=f"inc-rcaeval-{idx:03d}",
+                    t_true_start_ms=t_start,
+                    asset_graph=graph,
+                    metrics_meso=meso_rows,
+                    metrics_macro_baseline=macro_rows,
+                    ground_truth=gt,
+                )
+            )
+        if refs:
+            return refs
+
         case_dirs = sorted(p for p in root_dir.rglob("data.csv"))[: max(1, max_cases)]
         for idx, csv_path in enumerate(case_dirs, start=1):
             case_dir = csv_path.parent
             fault_label = case_dir.parent.name
-            svc_name = fault_label.split("_", 1)[0] if "_" in fault_label else fault_label
-            fault_type = fault_label.split("_", 1)[1] if "_" in fault_label else "cpu"
+            svc_name, fault_type = _parse_rcaeval_dir_label(fault_label)
             meso_rows: list[dict[str, Any]] = []
             macro_rows: list[dict[str, Any]] = []
             with csv_path.open("r", encoding="utf-8", newline="") as fh:

@@ -107,3 +107,58 @@ def test_all_four_adapters_emit_valid_4edge_snapshots(tmp_path: Path):
     _, gt_live, b_live = _assert_snapshot_clean_and_runnable(store, live_refs[0].manifest_uri, live_refs[0].ground_truth_uri)
     assert gt_live.is_normal_case
     assert len(b_live.findings) == 0
+
+
+def test_real_format_fixtures_rcaeval_parquet_smd_and_loghub_exception(tmp_path: Path):
+    enrichment_path = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
+    store = LocalFSStore(tmp_path / "store")
+
+    # 1. RCAEval HF metrics.parquet + inject_time.txt fixture (zero network).
+    case_dir = tmp_path / "rcaeval" / "re1ob_checkoutservice_cpu_1"
+    case_dir.mkdir(parents=True)
+    inj_s = 1_700_000_000
+    (case_dir / "inject_time.txt").write_text(str(inj_s), encoding="utf-8")
+    times = list(range(inj_s - 600, inj_s + 300, 15))
+    co_cpu = [10.0 + (0.2 if i % 2 == 0 else -0.2) if t < inj_s else 85.0 for i, t in enumerate(times)]
+    fe_lat = [5.0 + (0.1 if i % 2 == 0 else -0.1) if t < inj_s + 60 else 40.0 for i, t in enumerate(times)]
+    pq.write_table(
+        pa.table({"time": times, "checkoutservice_cpu": co_cpu, "frontend_latency": fe_lat}),
+        case_dir / "metrics.parquet",
+    )
+    rca_refs = load_rcaeval_subset(store, root_dir=tmp_path / "rcaeval", enrichment_path=enrichment_path)
+    assert len(rca_refs) == 1
+    _, gt_rca, b_rca = _assert_snapshot_clean_and_runnable(store, rca_refs[0].manifest_uri, rca_refs[0].ground_truth_uri)
+    assert gt_rca.root_cause_asset_ref == "workload:checkoutservice"
+    assert len(b_rca.findings) >= 1
+    assert any(h["root_asset_ref"] == "workload:checkoutservice" for h in b_rca.rca_hypotheses[:2])
+
+    # 2. SMD multi-row fixture with normal start + labeled anomaly segment.
+    smd_dir = tmp_path / "smd"
+    for split in ("train", "test", "test_label"):
+        (smd_dir / split).mkdir(parents=True)
+    train_rows = [f"{0.17 if i % 5 != 0 else 0.40},{0.20 + (i % 3) * 0.01},{0.50}" for i in range(300)]
+    test_rows = [f"{0.22 + (i % 4) * 0.02},{0.21},{0.50}" for i in range(250)]
+    labels = ["0"] * 250
+    for i in range(180, 210):
+        test_rows[i] = "0.22,0.95,0.50"
+        labels[i] = "1"
+    (smd_dir / "train" / "machine-1-2.txt").write_text("\n".join(train_rows) + "\n", encoding="utf-8")
+    (smd_dir / "test" / "machine-1-2.txt").write_text("\n".join(test_rows) + "\n", encoding="utf-8")
+    (smd_dir / "test_label" / "machine-1-2.txt").write_text("\n".join(labels) + "\n", encoding="utf-8")
+    smd_refs = load_smd_subset(store, root_dir=smd_dir, enrichment_path=enrichment_path)
+    assert len(smd_refs) == 2
+    _, gt_n, b_n = _assert_snapshot_clean_and_runnable(store, smd_refs[0].manifest_uri, smd_refs[0].ground_truth_uri)
+    _, gt_a, b_a = _assert_snapshot_clean_and_runnable(store, smd_refs[1].manifest_uri, smd_refs[1].ground_truth_uri)
+    assert gt_n.is_normal_case and len(b_n.findings) == 0
+    assert (not gt_a.is_normal_case) and len(b_a.findings) >= 1
+
+    # 3. LogHub WARN ... Got exception lines trigger Drain3 burst finding.
+    log_path = tmp_path / "HDFS_sample.log"
+    log_lines = [
+        f"081109 2140{i:02d} 2561 WARN dfs.DataNode$DataXceiver: Got exception while serving blk_{i} to /10.0.0.1"
+        for i in range(6)
+    ]
+    log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    lh_refs = load_loghub_subset(store, log_file=log_path, enrichment_path=enrichment_path)
+    _, _, b_lh = _assert_snapshot_clean_and_runnable(store, lh_refs[0].manifest_uri, lh_refs[0].ground_truth_uri)
+    assert len(b_lh.findings) >= 1

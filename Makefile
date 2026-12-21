@@ -101,7 +101,7 @@ fetch-subsets:
 	uv run python scripts/fetch_eval_subsets.py --data-root $(DATA_ROOT)
 
 eval-real-subsets:
-	uv run arimms-dp eval-snapshots --data-root $(DATA_ROOT) --definitions definitions --release-id rel-real-subsets --smd-dir $(DATA_ROOT)/raw_datasets/smd --loghub-file $(DATA_ROOT)/raw_datasets/loghub/HDFS_2k.log --mlflow-uri sqlite:///$(DATA_ROOT)/mlflow.db
+	uv run arimms-dp eval-snapshots --data-root $(DATA_ROOT) --definitions definitions --release-id rel-real-subsets --report-out eval-real-subsets-report.json --rcaeval-dir $(DATA_ROOT)/raw_datasets/rcaeval --smd-dir $(DATA_ROOT)/raw_datasets/smd --loghub-file $(DATA_ROOT)/raw_datasets/loghub/HDFS_2k.log --mlflow-uri sqlite:///$(DATA_ROOT)/mlflow.db
 
 index-runbooks:
 	uv run python -c "from pathlib import Path; from knowledge.indexer import KnowledgeIndexer; s = KnowledgeIndexer(qdrant_url='$(QDRANT_URL)').index_runbooks_dir(Path('definitions/runbooks')); print(s)"

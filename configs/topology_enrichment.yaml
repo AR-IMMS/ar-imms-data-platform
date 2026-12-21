@@ -26,15 +26,36 @@ datasets:
     services:
       frontend:
         host_ref: "asset:srv-rcaeval-01"
-        depends_on: [cartservice, checkoutservice]
+        depends_on: [adservice, cartservice, checkoutservice, currencyservice, productcatalogservice, recommendationservice, shippingservice]
       cartservice:
         host_ref: "asset:srv-rcaeval-01"
-        depends_on: [redis-cart]
+        depends_on: [redis, redis-cart]
       checkoutservice:
         host_ref: "asset:srv-rcaeval-02"
-        depends_on: [paymentservice, cartservice]
+        depends_on: [cartservice, currencyservice, emailservice, paymentservice, productcatalogservice, shippingservice]
+      recommendationservice:
+        host_ref: "asset:srv-rcaeval-02"
+        depends_on: [productcatalogservice]
       paymentservice:
         host_ref: "asset:srv-rcaeval-02"
+        depends_on: []
+      adservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      currencyservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      emailservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      productcatalogservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      shippingservice:
+        host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+      redis:
+        host_ref: "asset:srv-rcaeval-03"
         depends_on: []
       redis-cart:
         host_ref: "asset:srv-rcaeval-03"
