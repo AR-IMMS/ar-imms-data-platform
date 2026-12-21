@@ -17,19 +17,33 @@ from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
 
 SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
-    "version": "v1.5",
-    "baseline": "macro_t_minus_24h_median_mad_iqr_std_tail",
+    "version": "v1.6",
+    "baseline": "macro_t_minus_24h_median_mad_iqr_std_p99_p01",
     "fallback_baseline": "meso_first_25pct",
     "z_threshold": 3.5,
     "min_consecutive_breaches": 2,
     "tail_aware_min_samples": 30,
-    "tail_quantile_divisor": 2.576,
+    "tail_quantile_divisor": 2.326,
+    "ewma_alpha": 0.3,
+    "ewma_window_steps": 4,
+    "ewma_drift_z_threshold": 2.5,
+    "ewma_slope_scale_factor": 0.35,
+    "log_burst_window_s": 60,
+    "log_baseline_window_s": 300,
+    "log_min_error_count": 3,
     "log_baseline_burst_multiplier": 2.0,
+    "trace_error_rate_threshold": 0.05,
+    "trace_p95_ms_threshold": 500.0,
     "trace_self_time_z_threshold": 3.5,
+    "trace_min_pre_spans": 5,
+    "trace_min_active_spans": 5,
+    "pagerank_damping": 0.60,
+    "pagerank_onset_decay_s": 60.0,
+    "pagerank_shared_ancestor_up_scale": 2.5,
     "transforms": [
         {
             "op": "robust_zscore",
-            "dispersion_estimators": ["mad", "iqr", "0.75_std", "asymmetric_p99_p01"],
+            "dispersion_estimators": ["mad", "iqr", "winsorized_0.75_std_p01_p99", "asymmetric_p99_p01_onesided"],
             "scale_floor": 1e-3,
         },
         {"op": "causal_ewma_slope", "alpha": 0.3, "window_steps": 4, "drift_z_threshold": 2.5},
@@ -110,18 +124,20 @@ def score_snapshot_metrics(
         sigma_mad = 1.4826 * mad
         q75, q25 = np.percentile(arr, [75, 25])
         sigma_iqr = float(q75 - q25) / 1.349
-        sigma_std = float(np.std(arr))
-        # Multi-estimator floor prevents scale collapse when MAD == 0 on piecewise-flat metrics.
-        scale = max(sigma_mad, sigma_iqr, 0.75 * sigma_std, 1e-3)
-        # Empirical asymmetric tail floor suppresses healthy right/left-skewed bursts
-        # that stay within the historical 24h baseline envelope (only when >= 30 samples).
+        # Robust asymmetric quantile floor (p99/p01 over one-sided 99th-percentile divisor 2.326)
+        # and winsorized std (clipped to [p01, p99]) so a single extreme baseline spike cannot
+        # explode sigma_std or mute alerts for 24h.
         if arr.size >= 30:
             p01, p99 = np.percentile(arr, [1, 99])
-            tail_hi = max(float(p99) - median, 0.75 * (float(np.max(arr)) - median)) / 2.576
-            tail_lo = max(median - float(p01), 0.75 * (median - float(np.min(arr)))) / 2.576
+            sigma_std = float(np.std(np.clip(arr, p01, p99)))
+            tail_hi = max(0.0, float(p99) - median) / 2.326
+            tail_lo = max(0.0, median - float(p01)) / 2.326
         else:
+            sigma_std = float(np.std(arr))
             tail_hi = 0.0
             tail_lo = 0.0
+        # Multi-estimator floor prevents scale collapse when MAD == 0 on piecewise-flat metrics.
+        scale = max(sigma_mad, sigma_iqr, 0.75 * sigma_std, 1e-3)
 
         arr_meso = np.asarray([v for _, v in series], dtype=np.float64)
         slopes = causal_ewma_slope(arr_meso, alpha=0.3, window_steps=4)
@@ -181,6 +197,7 @@ def score_snapshot_metrics(
                 signal_name=metric_name,
                 onset_at=_ms_to_iso(first_breach_ts),
                 score=round(normalize_score(peak_z, scale=6.0), 4),
+                causal_z=round(peak_z, 4),
                 deviation=f"z={peak_z:.2f},slope={peak_slope:.3f} ({breach_reason})",
                 observed=round(peak_val, 4),
                 baseline=round(median, 4),

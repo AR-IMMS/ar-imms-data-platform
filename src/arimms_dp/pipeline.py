@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 import math
-import re
 from typing import Any
 
 from arimms_dp.fusion import fuse_chronological_findings
@@ -17,17 +16,11 @@ from arimms_dp.traces_events.snapshot_scorer import score_snapshot_traces_and_ev
 from contracts.v1 import EvidenceBundleV1, IncidentSnapshotV1
 
 
-_Z_RE = re.compile(r"z=([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
-
-
 def _finding_causal_strength(finding: Any) -> float:
     """Return an unsaturated causal deviation weight for RCA ranking."""
-    match = _Z_RE.search(str(getattr(finding, "deviation", "") or ""))
-    if match:
-        try:
-            z_val = float(match.group(1))
-        except ValueError:
-            z_val = 0.0
+    raw_z = getattr(finding, "causal_z", None)
+    if raw_z is not None:
+        z_val = float(raw_z)
         if math.isfinite(z_val) and z_val > 0.0:
             return math.log1p(min(z_val, 200.0))
     return max(0.5, float(getattr(finding, "score", 0.0)) * 3.0)
@@ -89,20 +82,22 @@ def run_arimms_dp(
     )
     missing_data.extend(metric_notes)
 
-    # Block 3: Drain3 logs (60s/5m burst + 1s onset_at).
+    # Block 3: Drain3 logs (60s/5m burst + 1s onset_at, strictly pre-fault baseline).
     log_findings = score_snapshot_logs(
         logs_micro,
         snapshot_id=snapshot.snapshot_id,
         artifact_uri=snapshot.artifacts.logs_micro_uri,
+        t_true_start_ms=snapshot.t_true_start_ms,
     )
 
-    # Block 4: Optional traces RED + change events.
+    # Block 4: Optional traces RED/self-time + change events (strictly pre-fault baseline).
     trace_event_findings = score_snapshot_traces_and_events(
         traces_micro,
         change_events_meso,
         snapshot_id=snapshot.snapshot_id,
         traces_uri=snapshot.artifacts.traces_micro_uri,
         events_uri=snapshot.artifacts.change_events_meso_uri,
+        t_true_start_ms=snapshot.t_true_start_ms,
     )
 
     # Block 5: Chronological Fusion + time-window maintenance filter.

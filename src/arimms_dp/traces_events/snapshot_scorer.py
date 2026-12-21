@@ -58,6 +58,7 @@ def score_snapshot_traces_and_events(
     snapshot_id: str,
     traces_uri: str | None = None,
     events_uri: str | None = None,
+    t_true_start_ms: int | None = None,
     error_rate_threshold: float = 0.05,
     p95_ms_threshold: float = 500.0,
     self_time_z_threshold: float = 3.5,
@@ -66,17 +67,8 @@ def score_snapshot_traces_and_events(
     findings: list[AnomalyFindingV1] = []
     self_durations = _compute_self_durations_ms(trace_rows)
     by_asset: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
-    all_ts: list[int] = []
     for row, self_ms in zip(trace_rows, self_durations):
-        ts = int(row.get("start_ts_ms") or 0)
-        if ts > 0:
-            all_ts.append(ts)
         by_asset[str(row.get("asset_ref") or "unknown")].append((row, self_ms))
-
-    global_min_ts = min(all_ts) if all_ts else 0
-    global_max_ts = max(all_ts) if all_ts else 0
-    has_pre_fault_window = (global_max_ts - global_min_ts) >= 120_000
-    split_ts = global_min_ts + int(0.45 * (global_max_ts - global_min_ts))
 
     trace_base = traces_uri or f"snapshot://{snapshot_id}/traces_micro.parquet"
     for asset_ref, paired in sorted(by_asset.items()):
@@ -85,16 +77,16 @@ def score_snapshot_traces_and_events(
         win_start = int(spans[0].get("start_ts_ms") or 0)
         win_end = int(spans[-1].get("start_ts_ms") or 0)
 
-        if has_pre_fault_window:
-            pre = [(s, sd) for s, sd in paired if int(s.get("start_ts_ms") or 0) < split_ts]
-            active = [(s, sd) for s, sd in paired if int(s.get("start_ts_ms") or 0) >= split_ts]
+        if t_true_start_ms is not None:
+            pre = [(s, sd) for s, sd in paired if int(s.get("start_ts_ms") or 0) < t_true_start_ms]
+            active = [(s, sd) for s, sd in paired if int(s.get("start_ts_ms") or 0) >= t_true_start_ms]
             if len(pre) >= 5 and len(active) >= 5:
                 pre_err_rate = sum(1 for s, _ in pre if _is_error_span(s)) / len(pre)
                 active_errs = [s for s, _ in active if _is_error_span(s)]
                 active_err_rate = len(active_errs) / len(active)
                 if len(active_errs) >= 2 and active_err_rate > max(error_rate_threshold, 2.0 * pre_err_rate):
                     onset_ms = int(active_errs[0].get("start_ts_ms") or win_start)
-                    err_z = (active_err_rate - pre_err_rate) / max(0.01, pre_err_rate)
+                    err_z = min(200.0, (active_err_rate - pre_err_rate) / max(0.01, pre_err_rate))
                     findings.append(
                         AnomalyFindingV1(
                             asset_ref=asset_ref,
@@ -102,7 +94,8 @@ def score_snapshot_traces_and_events(
                             signal_name="trace.red.error_rate",
                             onset_at=_ms_to_iso(onset_ms),
                             score=round(normalize_score(active_err_rate * 15.0, scale=4.0), 4),
-                            deviation=f"z={min(200.0, err_z):.2f},err_rate={active_err_rate:.2%},base_err={pre_err_rate:.2%}",
+                            causal_z=round(err_z, 4),
+                            deviation=f"z={err_z:.2f},err_rate={active_err_rate:.2%},base_err={pre_err_rate:.2%}",
                             observed=round(active_err_rate, 4),
                             baseline=round(pre_err_rate, 4),
                             evidence=EvidenceRef(
@@ -136,6 +129,7 @@ def score_snapshot_traces_and_events(
                             signal_name="trace.red.self_latency_ms",
                             onset_at=_ms_to_iso(int(slow_span.get("start_ts_ms") or win_start)),
                             score=round(normalize_score(z, scale=6.0), 4),
+                            causal_z=round(z, 4),
                             deviation=f"z={z:.2f},self_p95={active_p95:.1f}ms,base_p95={base_p95:.1f}ms",
                             observed=round(active_p95, 2),
                             baseline=round(base_p95, 2),

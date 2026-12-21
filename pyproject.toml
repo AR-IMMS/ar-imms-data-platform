@@ -64,6 +64,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.importlinter]
+include_external_packages = true
 root_packages = [
     "contracts",
     "storage",
@@ -118,11 +119,49 @@ name = "AI runtime read-only storage boundary"
 type = "forbidden"
 source_modules = ["ai_runtime"]
 forbidden_modules = [
-    "storage.store",
-    "storage.compaction",
-    "storage.manifest",
+    "storage",
+    "duckdb",
+]
+
+[[tool.importlinter.contracts]]
+name = "Hot-path no-DuckDB / no-offline-parquet boundary"
+type = "forbidden"
+source_modules = [
+    "snapshot_builder",
+    "ai_runtime",
+    "knowledge",
+    "arimms_dp.pipeline",
+    "arimms_dp.fusion",
+    "arimms_dp.router",
+    "arimms_dp.rca",
+    "arimms_dp.traces_events",
+    "arimms_dp.metrics.snapshot_scorer",
+    "arimms_dp.logs.snapshot_scorer",
+]
+forbidden_modules = [
+    "duckdb",
+    "storage.duckdb_client",
     "storage.parquet_io",
-    "storage.gt_reader",
+    "storage.aligned_reader",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layering: arimms_dp must not depend on upper layers"
+type = "forbidden"
+source_modules = ["arimms_dp"]
+forbidden_modules = [
+    "knowledge",
+    "snapshot_builder",
+    "ai_runtime",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layering: knowledge must not depend on snapshot_builder or ai_runtime"
+type = "forbidden"
+source_modules = ["knowledge"]
+forbidden_modules = [
+    "snapshot_builder",
+    "ai_runtime",
 ]
 
 [tool.uv]

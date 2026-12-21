@@ -367,7 +367,11 @@ def test_log_scorer_suppresses_chronic_steady_state_warnings_and_catches_new_bur
             }
         )
 
-    findings = score_snapshot_logs(logs, snapshot_id="snap-log-base")
+    findings = score_snapshot_logs(
+        logs,
+        snapshot_id="snap-log-base",
+        t_true_start_ms=_T0_MS + 240_000,
+    )
     assert len(findings) == 1
     assert findings[0].asset_ref == "workload:svc-b"
     assert findings[0].baseline == 0.0
@@ -419,10 +423,16 @@ def test_trace_scorer_self_time_attributes_delay_to_callee_not_caller() -> None:
             }
         )
 
-    findings = score_snapshot_traces_and_events(traces, [], snapshot_id="snap-trace-self")
+    findings = score_snapshot_traces_and_events(
+        traces,
+        [],
+        snapshot_id="snap-trace-self",
+        t_true_start_ms=_T0_MS + 180_000,
+    )
     assert len(findings) == 1
     assert findings[0].asset_ref == "workload:checkoutservice"
     assert findings[0].signal_name == "trace.red.self_latency_ms"
+    assert findings[0].causal_z is not None and findings[0].causal_z >= 3.5
 
     snap = IncidentSnapshotV1(
         snapshot_id="snap-trace-self",
@@ -456,3 +466,121 @@ def test_trace_scorer_self_time_attributes_delay_to_callee_not_caller() -> None:
         change_events_meso=[],
     )
     assert bundle.rca_hypotheses[0]["root_asset_ref"] == "workload:checkoutservice"
+
+
+def test_single_baseline_spike_does_not_mute_metric_alert_for_24h() -> None:
+    """Pure p99/p01 floor ensures 1/240 outlier in macro baseline never suppresses real faults."""
+    from arimms_dp.metrics.snapshot_scorer import score_snapshot_metrics
+
+    macro = [
+        {
+            "ts_ms": _T0_MS - 86_400_000 + i * 60_000,
+            "asset_ref": "asset:host-01",
+            "metric_name": "cpu_usage",
+            "value": 100.0 if i == 10 else 0.1 + (0.01 if i % 2 == 0 else -0.01),
+        }
+        for i in range(240)
+    ]
+    meso = [
+        {
+            "ts_ms": _T0_MS + i * 15_000,
+            "asset_ref": "asset:host-01",
+            "metric_name": "cpu_usage",
+            "value": 5.0 if i >= 4 else 0.1,
+        }
+        for i in range(12)
+    ]
+    findings, _ = score_snapshot_metrics(meso, macro, snapshot_id="snap-spike-proof")
+    assert len(findings) == 1
+    assert findings[0].causal_z is not None and findings[0].causal_z >= 3.5
+
+
+def test_log_scorer_never_uses_future_logs_to_suppress_minute_zero_burst() -> None:
+    """Zero lookahead: without pre-fault logs, later logs must not suppress an initial burst."""
+    from arimms_dp.logs.snapshot_scorer import score_snapshot_logs
+
+    logs: list[dict[str, object]] = []
+    # Burst of 6 errors in minute 0.
+    for j in range(6):
+        logs.append(
+            {
+                "ts_ms": _T0_MS + j * 5_000,
+                "asset_ref": "workload:svc-early",
+                "severity": "ERROR",
+                "body": f"SocketTimeout upstream failed id={j}",
+            }
+        )
+    # Later chronic errors in minutes 2..5 (strictly in the future relative to burst).
+    for minute in range(2, 6):
+        for j in range(6):
+            logs.append(
+                {
+                    "ts_ms": _T0_MS + minute * 60_000 + j * 5_000,
+                    "asset_ref": "workload:svc-early",
+                    "severity": "ERROR",
+                    "body": f"SocketTimeout upstream failed id={minute}-{j}",
+                }
+            )
+
+    findings = score_snapshot_logs(logs, snapshot_id="snap-log-nolookahead")
+    assert len(findings) == 1
+    assert findings[0].baseline == 0.0
+    assert findings[0].observed == 6.0
+
+
+def test_trace_scorer_without_t_true_start_uses_static_fallback_only() -> None:
+    """Zero lookahead: omitting t_true_start_ms must NOT split the window at 0.45."""
+    from arimms_dp.traces_events.snapshot_scorer import score_snapshot_traces_and_events
+
+    traces = [
+        {
+            "trace_id": f"tr-{i}",
+            "span_id": f"sp-{i}",
+            "parent_span_id": "",
+            "asset_ref": "workload:svc-slow",
+            "service": "svc-slow",
+            "start_ts_ms": _T0_MS + i * 15_000,
+            "duration_ms": 10.0 if i < 12 else 200.0,  # Below static 500ms threshold.
+            "status_code": "STATUS_CODE_OK",
+            "http_status": 200,
+        }
+        for i in range(24)
+    ]
+    # Without t_true_start_ms: static fallback (p95=200ms <= 500ms) -> no finding.
+    assert score_snapshot_traces_and_events(traces, [], snapshot_id="snap-no-boundary") == []
+    # With explicit causal boundary: pre-fault vs active self-latency triggers finding.
+    findings = score_snapshot_traces_and_events(
+        traces,
+        [],
+        snapshot_id="snap-with-boundary",
+        t_true_start_ms=_T0_MS + 180_000,
+    )
+    assert len(findings) == 1
+    assert findings[0].causal_z is not None and findings[0].causal_z >= 3.5
+
+
+def test_pipeline_causal_strength_reads_numeric_causal_z_without_regex() -> None:
+    """_finding_causal_strength must consume structured causal_z directly."""
+    from arimms_dp.pipeline import _finding_causal_strength
+    from contracts.v1 import AnomalyFindingV1
+
+    f_num = AnomalyFindingV1(
+        asset_ref="asset:a",
+        signal_type="metric",
+        signal_name="cpu",
+        onset_at="2026-12-21T00:00:00Z",
+        score=0.2,
+        causal_z=50.0,
+        deviation="no-z-token-here",
+    )
+    f_str_only = AnomalyFindingV1(
+        asset_ref="asset:b",
+        signal_type="metric",
+        signal_name="cpu",
+        onset_at="2026-12-21T00:00:00Z",
+        score=0.2,
+        causal_z=None,
+        deviation="z=50.00",
+    )
+    assert _finding_causal_strength(f_num) > _finding_causal_strength(f_str_only)
+    assert round(_finding_causal_strength(f_str_only), 4) == 0.6

@@ -72,6 +72,10 @@ class AnomalyFindingV1(VersionedModel):
     signal_name: str = Field(..., min_length=1, description="Metric, template, span, or event name.")
     onset_at: str = Field(..., min_length=1, description="ISO-8601 UTC onset timestamp (1s res for logs).")
     score: float = Field(..., ge=0.0, le=1.0, description="Unified anomaly score normalized to [0, 1].")
+    causal_z: float | None = Field(
+        default=None,
+        description="Structured numeric causal Z-score/deviation magnitude for RCA weighting.",
+    )
     deviation: str = Field(..., description="Human-readable deviation summary (e.g., 'z=6.2').")
     observed: float | str | None = None
     baseline: float | str | None = None
