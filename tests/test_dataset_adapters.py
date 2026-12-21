@@ -61,13 +61,16 @@ def test_all_four_adapters_emit_valid_4edge_snapshots(tmp_path: Path):
     store = LocalFSStore(tmp_path)
     enrichment_path = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
 
-    # Seed a tiny closed telemetry/v1 Parquet file to exercise live_r2 adapter.
-    tbl = pa.Table.from_pylist(
-        [
-            {"ts_ms": 1_766_300_000_000 + i * 15_000, "node_id": "vps-sg-01", "metric_name": "cpu_usage", "value": 25.0 + (0.1 if i % 2 == 0 else -0.1)}
-            for i in range(16)
-        ]
-    )
+    # Seed closed telemetry/v1 Parquet rows spanning real T-24h baseline + current meso window.
+    base_ts = 1_766_300_000_000
+    rows = [
+        {"ts_ms": base_ts - 86_400_000 + i * 15_000, "node_id": "vps-sg-01", "metric_name": "cpu_usage", "value": 25.0 + (0.1 if i % 2 == 0 else -0.1)}
+        for i in range(16)
+    ] + [
+        {"ts_ms": base_ts + i * 15_000, "node_id": "vps-sg-01", "metric_name": "cpu_usage", "value": 25.0 + (0.1 if i % 2 == 0 else -0.1)}
+        for i in range(16)
+    ]
+    tbl = pa.Table.from_pylist(rows)
     buf = BytesIO()
     pq.write_table(tbl, buf, compression="zstd")
     store.write_atomic("telemetry/v1/2026-12-21/part-000.parquet", buf.getvalue())
@@ -107,6 +110,23 @@ def test_all_four_adapters_emit_valid_4edge_snapshots(tmp_path: Path):
     _, gt_live, b_live = _assert_snapshot_clean_and_runnable(store, live_refs[0].manifest_uri, live_refs[0].ground_truth_uri)
     assert gt_live.is_normal_case
     assert len(b_live.findings) == 0
+
+
+def test_live_r2_returns_empty_without_real_prior_day_baseline(tmp_path: Path):
+    """Anti-tautology: 1h telemetry must return [] instead of self-shifting meso as baseline."""
+    store = LocalFSStore(tmp_path)
+    enrichment_path = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
+    tbl = pa.Table.from_pylist(
+        [
+            {"ts_ms": 1_766_300_000_000 + i * 15_000, "node_id": "vps-sg-01", "metric_name": "cpu_usage", "value": 25.0}
+            for i in range(16)
+        ]
+    )
+    buf = BytesIO()
+    pq.write_table(tbl, buf, compression="zstd")
+    store.write_atomic("telemetry/v1/2026-12-21/part-000.parquet", buf.getvalue())
+
+    assert load_live_r2_normal_snapshot(store, enrichment_path=enrichment_path) == []
 
 
 def test_real_format_fixtures_rcaeval_parquet_smd_and_loghub_exception(tmp_path: Path):

@@ -131,3 +131,31 @@ def test_release_manifest_immutability_promotion_and_rollback(tmp_path: Path):
 
     with pytest.raises(FileNotFoundError):
         rollback_release(store, "production", "rel-missing")
+
+
+def test_snapshot_eval_without_rag_or_llm_reports_citation_groundedness_none(tmp_path: Path):
+    store = LocalFSStore(tmp_path / "data")
+    enrichment = Path(__file__).resolve().parents[1] / "configs" / "topology_enrichment.yaml"
+    cases = [
+        *load_rcaeval_subset(store, enrichment_path=enrichment),
+        *load_smd_subset(store, enrichment_path=enrichment),
+    ]
+    report = evaluate_golden_snapshots(
+        store,
+        cases,
+        retriever=None,
+        llm=None,
+        release_id="rel-no-rag-llm",
+    )
+    assert report["metrics"]["manifest_integrity_rate"] == 1.0
+    assert report["metrics"]["citation_groundedness"] is None
+
+    mlruns_uri = f"sqlite:///{(tmp_path / 'mlflow-none.db').as_posix()}"
+    run_id = log_eval_run(
+        "arimms-test-eval-none",
+        params={"feature_set_hash": report["feature_set_hash"]},
+        metrics=report["metrics"],
+        tracking_uri=mlruns_uri,
+        run_name="rel-no-rag-llm",
+    )
+    assert run_id

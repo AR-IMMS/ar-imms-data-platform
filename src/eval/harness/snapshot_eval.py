@@ -64,27 +64,29 @@ class ReleaseGatePolicy:
     min_abstain_accuracy: float = 0.50
     min_degraded_fallback_rate: float = 1.0
 
-    def evaluate(self, metrics: dict[str, float]) -> tuple[bool, list[str]]:
+    def evaluate(self, metrics: dict[str, float | None]) -> tuple[bool, list[str]]:
         failures: list[str] = []
-        if metrics.get("event_f1", 0.0) < self.min_event_f1:
+        if (metrics.get("event_f1") or 0.0) < self.min_event_f1:
             failures.append(f"event_f1={metrics.get('event_f1')} < {self.min_event_f1}")
-        if metrics.get("normal_false_alarm_rate", 1.0) > self.max_normal_false_alarm_rate:
+        nfpr = metrics.get("normal_false_alarm_rate")
+        if (1.0 if nfpr is None else nfpr) > self.max_normal_false_alarm_rate:
             failures.append(
-                f"normal_false_alarm_rate={metrics.get('normal_false_alarm_rate')} > {self.max_normal_false_alarm_rate}"
+                f"normal_false_alarm_rate={nfpr} > {self.max_normal_false_alarm_rate}"
             )
-        if metrics.get("rca_top1", 0.0) < self.min_rca_top1:
+        if (metrics.get("rca_top1") or 0.0) < self.min_rca_top1:
             failures.append(f"rca_top1={metrics.get('rca_top1')} < {self.min_rca_top1}")
-        if metrics.get("rca_top3", 0.0) < self.min_rca_top3:
+        if (metrics.get("rca_top3") or 0.0) < self.min_rca_top3:
             failures.append(f"rca_top3={metrics.get('rca_top3')} < {self.min_rca_top3}")
-        if metrics.get("citation_groundedness", 0.0) < self.min_citation_groundedness:
+        cg = metrics.get("citation_groundedness")
+        if cg is not None and cg < self.min_citation_groundedness:
             failures.append(
-                f"citation_groundedness={metrics.get('citation_groundedness')} < {self.min_citation_groundedness}"
+                f"citation_groundedness={cg} < {self.min_citation_groundedness}"
             )
-        if metrics.get("abstain_accuracy", 0.0) < self.min_abstain_accuracy:
+        if (metrics.get("abstain_accuracy") or 0.0) < self.min_abstain_accuracy:
             failures.append(
                 f"abstain_accuracy={metrics.get('abstain_accuracy')} < {self.min_abstain_accuracy}"
             )
-        if metrics.get("degraded_fallback_rate", 0.0) < self.min_degraded_fallback_rate:
+        if (metrics.get("degraded_fallback_rate") or 0.0) < self.min_degraded_fallback_rate:
             failures.append(
                 f"degraded_fallback_rate={metrics.get('degraded_fallback_rate')} < {self.min_degraded_fallback_rate}"
             )
@@ -105,11 +107,13 @@ def evaluate_golden_snapshots(
         raise ValueError("evaluate_golden_snapshots requires at least one GoldenCaseRef")
 
     reader = SnapshotReader(store)
+    has_rag_or_llm = retriever is not None or llm is not None
     tp = fp = fn = 0
     normal_total = normal_fp = 0
     rca_total = rca_top1 = rca_top3 = 0
     mrr_sum = 0.0
     abstain_total = abstain_correct = 0
+    manifest_total = manifest_ok = 0
     grounded_total = grounded_ok = 0
     degraded_checked = degraded_ok = 0
     per_case: list[dict[str, Any]] = []
@@ -148,14 +152,44 @@ def evaluate_golden_snapshots(
             else:
                 fn += 1
 
-        # Groundedness: every non-abstain brief must carry at least one verified evidence ref.
-        grounded_total += 1
+        # Manifest integrity: always checked independently of RAG/LLM.
+        manifest_total += 1
         has_manifest_ref = any(
-            r.query_ref.endswith("manifest.json") and bool(r.sha256)
+            r.query_ref.endswith("manifest.json")
+            and bool(r.sha256)
+            and (not snap.sha256 or r.sha256 == snap.sha256)
             for r in brief.evidence_refs
         )
         if has_manifest_ref and brief.status in {"ok", "degraded", "abstain"}:
-            grounded_ok += 1
+            manifest_ok += 1
+
+        # Citation groundedness: measured ONLY when retriever or LLM is active.
+        if has_rag_or_llm:
+            grounded_total += 1
+            valid_prefixes = {
+                ref.manifest_uri,
+                f"snapshot://{snap.snapshot_id}/",
+                *(
+                    u
+                    for u in (
+                        snap.artifacts.metrics_meso_uri,
+                        snap.artifacts.metrics_macro_baseline_uri,
+                        snap.artifacts.logs_micro_uri,
+                        snap.artifacts.traces_micro_uri,
+                        snap.artifacts.change_events_meso_uri,
+                    )
+                    if u
+                ),
+            }
+            refs_anchored = all(
+                bool(r.query_ref)
+                and any(r.query_ref.startswith(prefix) or r.query_ref.endswith("manifest.json") for prefix in valid_prefixes)
+                for r in brief.evidence_refs
+            )
+            citations_valid = all(bool(str(c.get("doc_id") or "").strip()) for c in brief.citations)
+            non_empty_for_active = brief.status == "abstain" or len(brief.evidence_refs) >= 1
+            if has_manifest_ref and refs_anchored and citations_valid and non_empty_for_active:
+                grounded_ok += 1
 
         # RCA metrics on anomaly cases with labeled root cause.
         case_rank: int | None = None
@@ -205,7 +239,7 @@ def evaluate_golden_snapshots(
     precision = tp / (tp + fp) if (tp + fp) else 0.0
     recall = tp / (tp + fn) if (tp + fn) else 0.0
     event_f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
-    metrics = {
+    metrics: dict[str, float | None] = {
         "event_f1": round(event_f1, 4),
         "event_precision": round(precision, 4),
         "event_recall": round(recall, 4),
@@ -213,7 +247,12 @@ def evaluate_golden_snapshots(
         "rca_top1": round(rca_top1 / rca_total, 4) if rca_total else 0.0,
         "rca_top3": round(rca_top3 / rca_total, 4) if rca_total else 0.0,
         "rca_mrr": round(mrr_sum / rca_total, 4) if rca_total else 0.0,
-        "citation_groundedness": round(grounded_ok / grounded_total, 4) if grounded_total else 0.0,
+        "manifest_integrity_rate": round(manifest_ok / manifest_total, 4) if manifest_total else 0.0,
+        "citation_groundedness": (
+            round(grounded_ok / grounded_total, 4)
+            if has_rag_or_llm and grounded_total
+            else None
+        ),
         "abstain_accuracy": round(abstain_correct / abstain_total, 4) if abstain_total else 1.0,
         "degraded_fallback_rate": round(degraded_ok / degraded_checked, 4) if degraded_checked else 1.0,
     }

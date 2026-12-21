@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest = build_release_manifest(
                 release_id=args.release_id,
                 feature_set_hash=str(rep["feature_set_hash"]),
-                eval_metrics=dict(rep["metrics"]),
+                eval_metrics={k: float(v) for k, v in dict(rep["metrics"]).items() if v is not None},
                 alias=args.alias,
                 qdrant_snapshot_id=args.qdrant_snapshot_id,
             )

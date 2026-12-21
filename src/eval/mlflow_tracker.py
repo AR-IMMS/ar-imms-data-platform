@@ -23,7 +23,7 @@ def _normalize_tracking_uri(tracking_uri: str | None) -> str:
 def log_eval_run(
     experiment_name: str,
     params: dict[str, Any],
-    metrics: dict[str, float],
+    metrics: dict[str, float | None],
     *,
     tracking_uri: str | None = None,
     artifact_path: Path | None = None,
@@ -36,7 +36,7 @@ def log_eval_run(
     mlflow.set_experiment(experiment_name)
     with mlflow.start_run(run_name=run_name) as run:
         mlflow.log_params({k: str(v) for k, v in params.items()})
-        mlflow.log_metrics({k: float(v) for k, v in metrics.items()})
+        mlflow.log_metrics({k: float(v) for k, v in metrics.items() if v is not None})
         if artifact_path is not None and artifact_path.exists():
             mlflow.log_artifact(str(artifact_path))
         return str(run.info.run_id)
