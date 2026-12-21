@@ -72,27 +72,27 @@ def load_smd_subset(
             # Uniform, label-agnostic stride across telemetry vector (never selected by ground truth).
             dims = list(range(0, n_cols, 3)) if n_cols >= 12 else list(range(n_cols))
 
-            # Unlabeled full-cycle Macro baseline sampled evenly across all available train days.
-            if train_lines:
-                stride = max(1, len(train_lines) // 240)
-                sampled_train = train_lines[::stride][:240]
-            else:
-                sampled_train = []
-            macro_rows: list[dict[str, Any]] = []
-            for i, line in enumerate(sampled_train):
-                parts = line.split(",")
-                for d in dims:
-                    if d < len(parts):
-                        macro_rows.append(
-                            {
-                                "ts_ms": _BASE_TS_MS - _DAY_MS + i * 60_000,
-                                "asset_ref": host_ref,
-                                "node_id": machine_id,
-                                "metric_name": f"smd_dim_{d}",
-                                "value": float(parts[d]),
-                                "labels_json": "{}",
-                            }
-                        )
+            def _build_macro(source_lines: list[str]) -> list[dict[str, Any]]:
+                if not source_lines:
+                    return []
+                stride = max(1, len(source_lines) // 240)
+                sampled = source_lines[::stride][:240]
+                rows: list[dict[str, Any]] = []
+                for i, line in enumerate(sampled):
+                    parts = line.split(",")
+                    for d in dims:
+                        if d < len(parts):
+                            rows.append(
+                                {
+                                    "ts_ms": _BASE_TS_MS - _DAY_MS + i * 60_000,
+                                    "asset_ref": host_ref,
+                                    "node_id": machine_id,
+                                    "metric_name": f"smd_dim_{d}",
+                                    "value": float(parts[d]),
+                                    "labels_json": "{}",
+                                }
+                            )
+                return rows
 
             def _build_meso(start_idx: int, end_idx: int) -> list[dict[str, Any]]:
                 rows: list[dict[str, Any]] = []
@@ -112,40 +112,87 @@ def load_smd_subset(
                             )
                 return rows
 
-            # Emit healthy baseline slice from start of test if unlabeled normal.
-            norm_end = min(120, len(test_lines))
-            if not any(labels[:norm_end]):
-                case_idx += 1
-                snap_id = f"snap-smd-{case_idx:03d}"
-                gt = GoldenCaseGroundTruthV1(
-                    snapshot_id=snap_id,
-                    is_normal_case=True,
-                    fault_type="none",
-                    t_inject_ms=None,
-                    root_cause_asset_ref=None,
-                    affected_asset_refs=[],
-                    expected_runbook_ids=[],
-                    should_abstain=True,
-                )
-                refs.append(
-                    write_golden_snapshot(
-                        store,
-                        dataset="smd",
+            if len(test_lines) >= 2880:
+                # Real multi-day SMD: use rolling prior-24h baseline (matches LGTM production semantics)
+                # and emit up to 4 non-overlapping clean normal windows per machine for objective FPR.
+                emitted_norm = 0
+                for day in range(1, 6):
+                    win_s = day * 1440
+                    win_e = win_s + 120
+                    base_s = (day - 1) * 1440
+                    base_e = win_s
+                    if win_e > len(test_lines):
+                        break
+                    if any(labels[win_s:win_e]) or any(labels[base_s:base_e]):
+                        continue
+                    case_idx += 1
+                    snap_id = f"snap-smd-{case_idx:03d}"
+                    gt = GoldenCaseGroundTruthV1(
                         snapshot_id=snap_id,
-                        incident_id=f"inc-smd-{case_idx:03d}",
-                        t_true_start_ms=_BASE_TS_MS,
-                        asset_graph=graph,
-                        metrics_meso=_build_meso(0, norm_end),
-                        metrics_macro_baseline=macro_rows,
-                        ground_truth=gt,
+                        is_normal_case=True,
+                        fault_type="none",
+                        t_inject_ms=None,
+                        root_cause_asset_ref=None,
+                        affected_asset_refs=[],
+                        expected_runbook_ids=[],
+                        should_abstain=True,
                     )
-                )
+                    refs.append(
+                        write_golden_snapshot(
+                            store,
+                            dataset="smd",
+                            snapshot_id=snap_id,
+                            incident_id=f"inc-smd-{case_idx:03d}",
+                            t_true_start_ms=_BASE_TS_MS,
+                            asset_graph=graph,
+                            metrics_meso=_build_meso(win_s, win_e),
+                            metrics_macro_baseline=_build_macro(test_lines[base_s:base_e]),
+                            ground_truth=gt,
+                        )
+                    )
+                    emitted_norm += 1
+                    if emitted_norm >= 4:
+                        break
+            else:
+                # Short fixture: preserve full-train Macro baseline + leading normal slice.
+                norm_end = min(120, len(test_lines))
+                if not any(labels[:norm_end]):
+                    case_idx += 1
+                    snap_id = f"snap-smd-{case_idx:03d}"
+                    gt = GoldenCaseGroundTruthV1(
+                        snapshot_id=snap_id,
+                        is_normal_case=True,
+                        fault_type="none",
+                        t_inject_ms=None,
+                        root_cause_asset_ref=None,
+                        affected_asset_refs=[],
+                        expected_runbook_ids=[],
+                        should_abstain=True,
+                    )
+                    refs.append(
+                        write_golden_snapshot(
+                            store,
+                            dataset="smd",
+                            snapshot_id=snap_id,
+                            incident_id=f"inc-smd-{case_idx:03d}",
+                            t_true_start_ms=_BASE_TS_MS,
+                            asset_graph=graph,
+                            metrics_meso=_build_meso(0, norm_end),
+                            metrics_macro_baseline=_build_macro(train_lines),
+                            ground_truth=gt,
+                        )
+                    )
 
             # Emit real anomaly window anchored on the first labeled segment (like RCAEval inject_time).
             if any(labels):
                 a0 = labels.index(1)
                 win_start = max(0, a0 - 30)
                 win_end = min(len(test_lines), a0 + 90)
+                macro_src = (
+                    test_lines[win_start - 1440 : win_start]
+                    if win_start >= 1440 and len(test_lines) >= 2880
+                    else train_lines
+                )
                 case_idx += 1
                 snap_id = f"snap-smd-{case_idx:03d}"
                 gt = GoldenCaseGroundTruthV1(
@@ -167,7 +214,7 @@ def load_smd_subset(
                         t_true_start_ms=_BASE_TS_MS,
                         asset_graph=graph,
                         metrics_meso=_build_meso(win_start, win_end),
-                        metrics_macro_baseline=macro_rows,
+                        metrics_macro_baseline=_build_macro(macro_src),
                         ground_truth=gt,
                     )
                 )

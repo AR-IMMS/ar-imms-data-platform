@@ -302,3 +302,40 @@ def test_pipeline_causal_strength_ranks_strong_early_root_over_weak_late_leaf() 
     )
     assert bundle.rca_hypotheses
     assert bundle.rca_hypotheses[0]["root_asset_ref"] == "workload:checkout"
+
+
+def test_heavy_tailed_baseline_burst_inside_envelope_avoids_false_alarm() -> None:
+    # 100-point baseline: 94 near 0.002 + 6 healthy bursts up to 0.60.
+    base_vals = [0.002] * 94 + [0.25, 0.35, 0.45, 0.50, 0.55, 0.60]
+    macro = [
+        {
+            "ts_ms": _T0_MS - 86_400_000 + i * 60_000,
+            "asset_ref": "asset:srv-tail-01",
+            "metric_name": "burst_queue",
+            "value": v,
+        }
+        for i, v in enumerate(base_vals)
+    ]
+    normal_meso = [
+        {
+            "ts_ms": _T0_MS + i * 60_000,
+            "asset_ref": "asset:srv-tail-01",
+            "metric_name": "burst_queue",
+            "value": 0.45 if i in (4, 5) else 0.01,
+        }
+        for i in range(12)
+    ]
+    findings_norm, _ = score_snapshot_metrics(normal_meso, macro, snapshot_id="snap-tail-norm")
+    assert findings_norm == []
+
+    extreme_meso = [
+        {
+            "ts_ms": _T0_MS + i * 60_000,
+            "asset_ref": "asset:srv-tail-01",
+            "metric_name": "burst_queue",
+            "value": 1.80 if i in (4, 5) else 0.01,
+        }
+        for i in range(12)
+    ]
+    findings_ext, _ = score_snapshot_metrics(extreme_meso, macro, snapshot_id="snap-tail-ext")
+    assert len(findings_ext) == 1

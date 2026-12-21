@@ -17,15 +17,17 @@ from contracts.common import EvidenceRef
 from contracts.v1 import AnomalyFindingV1
 
 SNAPSHOT_FEATURE_SPEC: dict[str, Any] = {
-    "version": "v1.2",
-    "baseline": "macro_t_minus_24h_median_mad_iqr_std",
+    "version": "v1.3",
+    "baseline": "macro_t_minus_24h_median_mad_iqr_std_tail",
     "fallback_baseline": "meso_first_25pct",
     "z_threshold": 3.5,
     "min_consecutive_breaches": 2,
+    "tail_aware_min_samples": 30,
+    "tail_quantile_divisor": 2.576,
     "transforms": [
         {
             "op": "robust_zscore",
-            "dispersion_estimators": ["mad", "iqr", "0.75_std"],
+            "dispersion_estimators": ["mad", "iqr", "0.75_std", "asymmetric_p99_p01"],
             "scale_floor": 1e-3,
         },
         {"op": "causal_ewma_slope", "alpha": 0.3, "window_steps": 4, "drift_z_threshold": 2.5},
@@ -109,6 +111,15 @@ def score_snapshot_metrics(
         sigma_std = float(np.std(arr))
         # Multi-estimator floor prevents scale collapse when MAD == 0 on piecewise-flat metrics.
         scale = max(sigma_mad, sigma_iqr, 0.75 * sigma_std, 1e-3)
+        # Empirical asymmetric tail floor suppresses healthy right/left-skewed bursts
+        # that stay within the historical 24h baseline envelope (only when >= 30 samples).
+        if arr.size >= 30:
+            p01, p99 = np.percentile(arr, [1, 99])
+            tail_hi = max(float(p99) - median, 0.75 * (float(np.max(arr)) - median)) / 2.576
+            tail_lo = max(median - float(p01), 0.75 * (median - float(np.min(arr)))) / 2.576
+        else:
+            tail_hi = 0.0
+            tail_lo = 0.0
 
         arr_meso = np.asarray([v for _, v in series], dtype=np.float64)
         slopes = causal_ewma_slope(arr_meso, alpha=0.3, window_steps=4)
@@ -126,11 +137,12 @@ def score_snapshot_metrics(
         run_peak_z = 0.0
         run_peak_val = median
         for idx, (ts_ms, val) in enumerate(series):
-            z = abs(val - median) / scale
+            eff_scale = max(scale, tail_hi if val >= median else tail_lo)
+            z = abs(val - median) / eff_scale
             slope_val = slopes[idx]
             is_drift = (
                 math.isfinite(float(slope_val))
-                and abs(float(slope_val)) >= (0.35 * scale)
+                and abs(float(slope_val)) >= (0.35 * eff_scale)
                 and z >= 2.5
             )
             if z >= z_threshold or is_drift:
