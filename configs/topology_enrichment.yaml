@@ -43,22 +43,72 @@ datasets:
         host_ref: "asset:srv-rcaeval-03"
         depends_on: []
       currencyservice:
-        host_ref: "asset:srv-rcaeval-03"
+        host_ref: "asset:srv-rcaeval-04"
         depends_on: []
       emailservice:
-        host_ref: "asset:srv-rcaeval-03"
+        host_ref: "asset:srv-rcaeval-04"
         depends_on: []
       productcatalogservice:
-        host_ref: "asset:srv-rcaeval-03"
+        host_ref: "asset:srv-rcaeval-05"
         depends_on: []
       shippingservice:
-        host_ref: "asset:srv-rcaeval-03"
+        host_ref: "asset:srv-rcaeval-05"
         depends_on: []
       redis:
         host_ref: "asset:srv-rcaeval-03"
         depends_on: []
       redis-cart:
         host_ref: "asset:srv-rcaeval-03"
+        depends_on: []
+
+  rcaeval_sockshop:
+    rack_ref: "rack:r-sockshop-1"
+    cooling_ref: "asset:crac-eval-01"
+    services:
+      front-end:
+        host_ref: "asset:srv-ss-01"
+        depends_on: [carts, catalogue, orders, user]
+      orders:
+        host_ref: "asset:srv-ss-02"
+        depends_on: [carts, orders-db, payment, shipping, user]
+      carts:
+        host_ref: "asset:srv-ss-01"
+        depends_on: [carts-db]
+      catalogue:
+        host_ref: "asset:srv-ss-03"
+        depends_on: [catalogue-db]
+      user:
+        host_ref: "asset:srv-ss-04"
+        depends_on: [user-db]
+      shipping:
+        host_ref: "asset:srv-ss-05"
+        depends_on: [rabbitmq]
+      queue-master:
+        host_ref: "asset:srv-ss-05"
+        depends_on: [rabbitmq]
+      payment:
+        host_ref: "asset:srv-ss-02"
+        depends_on: []
+      carts-db:
+        host_ref: "asset:srv-ss-01"
+        depends_on: []
+      catalogue-db:
+        host_ref: "asset:srv-ss-03"
+        depends_on: []
+      orders-db:
+        host_ref: "asset:srv-ss-02"
+        depends_on: []
+      user-db:
+        host_ref: "asset:srv-ss-04"
+        depends_on: []
+      rabbitmq:
+        host_ref: "asset:srv-ss-05"
+        depends_on: []
+      rabbitmq-exporter:
+        host_ref: "asset:srv-ss-05"
+        depends_on: []
+      session-db:
+        host_ref: "asset:srv-ss-04"
         depends_on: []
 
   smd:

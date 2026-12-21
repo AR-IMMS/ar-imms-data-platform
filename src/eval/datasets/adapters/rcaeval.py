@@ -23,8 +23,8 @@ _BASE_TS_MS = 1_766_000_000_000
 _DAY_MS = 86_400_000
 
 
-def _build_rcaeval_graph(enrichment: dict[str, Any]):
-    cfg = enrichment["datasets"]["rcaeval"]
+def _build_rcaeval_graph(enrichment: dict[str, Any], dataset_key: str = "rcaeval"):
+    cfg = enrichment["datasets"][dataset_key]
     services: dict[str, Any] = cfg["services"]
     hosts_seen: dict[str, str] = {}
     workloads: list[tuple[str, str, str]] = []
@@ -37,7 +37,7 @@ def _build_rcaeval_graph(enrichment: dict[str, Any]):
         for dst in spec.get("depends_on") or []:
             deps.append((wl_ref, f"workload:{dst}"))
     return build_base_hierarchy_graph(
-        graph_version="rcaeval-4edge-v1",
+        graph_version=f"{dataset_key}-4edge-v1",
         site_ref=enrichment["default_site"]["ref"],
         room_ref=enrichment["default_room"]["ref"],
         rack_ref=cfg["rack_ref"],
@@ -166,11 +166,77 @@ def _load_parquet_case(
     return meso_rows, macro_rows, int(inject_s * 1000)
 
 
+_LOG_ERR_TOKENS = ("error", "fatal", "fail", "exception", "timeout", "warn")
+
+
+def _load_parquet_logs(
+    log_path: Path,
+    *,
+    inject_s: float,
+    known_services: set[str],
+    max_rows: int = 300,
+) -> list[dict[str, Any]]:
+    """Read optional RCAEval ``logs.parquet`` inside the micro horizon around ``inject_s``."""
+    if not log_path.exists():
+        return []
+    try:
+        tbl = pq.read_table(log_path, columns=["timestamp", "container_name", "message"])
+    except Exception:
+        return []
+    if tbl.num_rows == 0:
+        return []
+
+    win_start = inject_s - 300.0
+    win_end = inject_s + 300.0
+    timestamps = tbl["timestamp"].to_pylist()
+    containers = tbl["container_name"].to_pylist()
+    messages = tbl["message"].to_pylist()
+
+    out: list[dict[str, Any]] = []
+    for ts_raw, svc_raw, msg_raw in zip(timestamps, containers, messages):
+        if ts_raw is None or msg_raw is None:
+            continue
+        ts_val = float(ts_raw)
+        # Normalize millisecond timestamps if present.
+        if ts_val > 1e11:
+            ts_val /= 1000.0
+        if not (win_start <= ts_val <= win_end):
+            continue
+        svc = str(svc_raw or "").strip()
+        if svc not in known_services:
+            continue
+        msg = str(msg_raw)
+        low = msg.lower()
+        if not any(tok in low for tok in _LOG_ERR_TOKENS):
+            continue
+        out.append(
+            {
+                "ts_ms": int(ts_val * 1000),
+                "asset_ref": f"workload:{svc}",
+                "node_id": svc,
+                "service": svc,
+                "severity": "error",
+                "body": msg[:500],
+                "trace_id": "",
+            }
+        )
+        if len(out) >= max_rows:
+            break
+    return out
+
+
+def _dataset_key_for_case(case_name: str, enrichment: dict[str, Any]) -> str:
+    prefix = case_name.split("_", 1)[0].lower()
+    if prefix.endswith("ss") and "rcaeval_sockshop" in enrichment["datasets"]:
+        return "rcaeval_sockshop"
+    return "rcaeval"
+
+
 def load_rcaeval_subset(
     store: Store,
     root_dir: Path | None = None,
     *,
-    max_cases: int = 35,
+    max_cases: int = 500,
     enrichment_path: Path | None = None,
 ) -> list[GoldenCaseRef]:
     """Ingest up to ``max_cases`` RCAEval Parquet or CSV fault directories into golden snapshots.
@@ -179,20 +245,30 @@ def load_rcaeval_subset(
     subset fixture so offline CI and smoke tests stay deterministic and zero-download.
     """
     enrichment = load_topology_enrichment(enrichment_path)
-    known_services = set(enrichment["datasets"]["rcaeval"]["services"].keys())
-    graph = _build_rcaeval_graph(enrichment)
+    graphs: dict[str, Any] = {}
+    services_by_key: dict[str, set[str]] = {}
     refs: list[GoldenCaseRef] = []
 
     if root_dir is not None and root_dir.exists():
         pq_paths = sorted(root_dir.rglob("metrics.parquet"))[: max(1, max_cases)]
         for idx, pq_path in enumerate(pq_paths, start=1):
             case_name = pq_path.parent.name
+            ds_key = _dataset_key_for_case(case_name, enrichment)
+            if ds_key not in graphs:
+                graphs[ds_key] = _build_rcaeval_graph(enrichment, dataset_key=ds_key)
+                services_by_key[ds_key] = set(enrichment["datasets"][ds_key]["services"].keys())
+            known_services = services_by_key[ds_key]
             svc_name, fault_type = _parse_rcaeval_dir_label(case_name)
             meso_rows, macro_rows, inject_ms = _load_parquet_case(
                 pq_path, known_services=known_services
             )
             if not meso_rows:
                 continue
+            logs_micro = _load_parquet_logs(
+                pq_path.parent / "logs.parquet",
+                inject_s=inject_ms / 1000.0,
+                known_services=known_services,
+            )
             t_start = inject_ms - 120_000
             snap_id = f"snap-rcaeval-{idx:03d}"
             gt = GoldenCaseGroundTruthV1(
@@ -211,15 +287,18 @@ def load_rcaeval_subset(
                     snapshot_id=snap_id,
                     incident_id=f"inc-rcaeval-{idx:03d}",
                     t_true_start_ms=t_start,
-                    asset_graph=graph,
+                    asset_graph=graphs[ds_key],
                     metrics_meso=meso_rows,
                     metrics_macro_baseline=macro_rows,
+                    logs_micro=logs_micro,
                     ground_truth=gt,
+                    missing_sources=["traces"] if logs_micro else ["logs", "traces"],
                 )
             )
         if refs:
             return refs
 
+        graph = _build_rcaeval_graph(enrichment, dataset_key="rcaeval")
         case_dirs = sorted(p for p in root_dir.rglob("data.csv"))[: max(1, max_cases)]
         for idx, csv_path in enumerate(case_dirs, start=1):
             case_dir = csv_path.parent
@@ -284,6 +363,7 @@ def load_rcaeval_subset(
             return refs
 
     # Deterministic representative 3-case subset (no external downloads required).
+    graph = _build_rcaeval_graph(enrichment, dataset_key="rcaeval")
     synthetic_specs = [
         ("001", "paymentservice", "cpu", "paymentservice_cpu", "rb-node-high-cpu-load"),
         ("002", "cartservice", "mem", "cartservice_mem", "rb-container-oom-killed"),

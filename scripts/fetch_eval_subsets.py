@@ -14,6 +14,8 @@ import json
 import subprocess
 import sys
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -64,26 +66,29 @@ def fetch_loghub_subset(out_dir: Path) -> dict[str, int]:
     return results
 
 
+RCAEVAL_SUITES = ("re1ob_", "re2ob_", "re3ob_", "re1ss_", "re2ss_", "re3ss_")
+
+
 def _select_rcaeval_cases(dirs: list[str], max_cases: int) -> list[str]:
-    """Select diverse ``re1ob_*``/``re2ob_*`` cases round-robin across (service, fault)."""
-    groups: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    """Select diverse OB + Sock Shop cases round-robin across (suite, service, fault)."""
+    groups: dict[tuple[str, str, str], list[tuple[int, str]]] = {}
     for name in sorted(dirs):
-        if not (name.startswith("re1ob_") or name.startswith("re2ob_")):
+        if not name.startswith(RCAEVAL_SUITES):
             continue
         parts = name.split("_")
         if len(parts) < 4:
             continue
-        service, fault = parts[1], parts[2]
+        suite, service, fault = parts[0], parts[1], parts[2]
         try:
             run_num = int(parts[3])
         except ValueError:
             run_num = 99
-        groups.setdefault((service, fault), []).append((run_num, name))
+        groups.setdefault((suite, service, fault), []).append((run_num, name))
     for key in groups:
         groups[key].sort(key=lambda item: (item[0], item[1]))
 
     selected: list[str] = []
-    ordered_keys = sorted(groups.keys(), key=lambda k: (k[1], k[0]))
+    ordered_keys = sorted(groups.keys(), key=lambda k: (k[2], k[0], k[1]))
     round_idx = 0
     while len(selected) < max_cases:
         added = False
@@ -100,45 +105,101 @@ def _select_rcaeval_cases(dirs: list[str], max_cases: int) -> list[str]:
     return selected
 
 
-def fetch_rcaeval_subset(out_dir: Path, max_cases: int = 30) -> dict[str, object]:
-    """Fetch a compact, diverse slice of real RCAEval Parquet cases from Hugging Face."""
+def _download_rcaeval_case(out_dir: Path, case_name: str) -> tuple[str, int, bool]:
+    """Download one case's metrics.parquet, inject_time.txt, and optional logs.parquet."""
+    case_dir = out_dir / case_name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    pq_path = case_dir / "metrics.parquet"
+    inj_path = case_dir / "inject_time.txt"
+    log_path = case_dir / "logs.parquet"
+    wants_logs = case_name.startswith(("re2", "re3"))
+
+    if pq_path.exists() and pq_path.stat().st_size > 0 and inj_path.exists() and inj_path.stat().st_size > 0:
+        existing_bytes = pq_path.stat().st_size + inj_path.stat().st_size
+        if log_path.exists():
+            existing_bytes += log_path.stat().st_size
+        elif wants_logs:
+            try:
+                raw_log = _download_bytes(f"{RCAEVAL_HF_FILE_BASE}/{case_name}/logs.parquet", timeout=45.0)
+                log_path.write_bytes(raw_log)
+                existing_bytes += len(raw_log)
+            except (HTTPError, URLError, TimeoutError, OSError):
+                pass
+        return case_name, existing_bytes, True
+
+    case_bytes = 0
+    for filename, target in (("metrics.parquet", pq_path), ("inject_time.txt", inj_path)):
+        url = f"{RCAEVAL_HF_FILE_BASE}/{case_name}/{filename}"
+        raw = _download_bytes(url, timeout=45.0)
+        target.write_bytes(raw)
+        case_bytes += len(raw)
+
+    if wants_logs:
+        try:
+            raw_log = _download_bytes(f"{RCAEVAL_HF_FILE_BASE}/{case_name}/logs.parquet", timeout=45.0)
+            log_path.write_bytes(raw_log)
+            case_bytes += len(raw_log)
+        except (HTTPError, URLError, TimeoutError, OSError):
+            pass
+
+    return case_name, case_bytes, False
+
+
+def fetch_rcaeval_subset(
+    out_dir: Path,
+    max_cases: int = 500,
+    *,
+    max_bytes: int = 250 * 1024 * 1024,
+    max_workers: int = 8,
+) -> dict[str, object]:
+    """Fetch a diverse Online Boutique + Sock Shop RCAEval slice bounded by ``max_bytes``."""
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         listing = json.loads(_download_bytes(RCAEVAL_HF_TREE_URL, timeout=20.0).decode("utf-8"))
         dirs = [e["path"] for e in listing if isinstance(e, dict) and e.get("type") == "directory"]
         cases = _select_rcaeval_cases(dirs, max_cases=max(1, max_cases))
         if not cases:
-            return {"status": "unavailable", "reason": "No re1ob_/re2ob_ directories found on Hugging Face"}
+            return {"status": "unavailable", "reason": "No re1/re2/re3 OB/SS directories found on Hugging Face"}
 
         downloaded = 0
         skipped_existing = 0
+        failed = 0
         total_bytes = 0
+        suite_counts: Counter[str] = Counter()
         fetched_cases: list[str] = []
-        for case_name in cases:
-            case_dir = out_dir / case_name
-            case_dir.mkdir(parents=True, exist_ok=True)
-            pq_path = case_dir / "metrics.parquet"
-            inj_path = case_dir / "inject_time.txt"
-            if pq_path.exists() and pq_path.stat().st_size > 0 and inj_path.exists() and inj_path.stat().st_size > 0:
-                skipped_existing += 1
-                total_bytes += pq_path.stat().st_size + inj_path.stat().st_size
-                fetched_cases.append(case_name)
-                continue
-            for filename, target in (("metrics.parquet", pq_path), ("inject_time.txt", inj_path)):
-                url = f"{RCAEVAL_HF_FILE_BASE}/{case_name}/{filename}"
-                raw = _download_bytes(url, timeout=45.0)
-                target.write_bytes(raw)
-                total_bytes += len(raw)
-            downloaded += 1
-            fetched_cases.append(case_name)
+
+        # Process in bounded waves so total downloaded bytes stay within max_bytes.
+        idx = 0
+        wave_size = max(1, max_workers * 2)
+        while idx < len(cases) and total_bytes < max_bytes:
+            wave = cases[idx : idx + wave_size]
+            idx += wave_size
+            with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+                futs = [pool.submit(_download_rcaeval_case, out_dir, c) for c in wave]
+                for fut in as_completed(futs):
+                    try:
+                        cname, cbytes, existed = fut.result()
+                    except Exception:
+                        failed += 1
+                        continue
+                    total_bytes += cbytes
+                    fetched_cases.append(cname)
+                    suite_counts[cname.split("_", 1)[0]] += 1
+                    if existed:
+                        skipped_existing += 1
+                    else:
+                        downloaded += 1
 
         return {
             "status": "ok",
             "source": "huggingface:phamquiluan/RCAEval",
             "downloaded": downloaded,
             "skipped_existing": skipped_existing,
+            "failed": failed,
+            "cases_count": len(fetched_cases),
             "total_bytes": total_bytes,
-            "cases": fetched_cases,
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "by_suite": dict(sorted(suite_counts.items())),
         }
     except (HTTPError, URLError, ValueError, TimeoutError, OSError) as exc:
         return {"status": "unavailable", "reason": str(exc)}
@@ -186,7 +247,8 @@ def snapshot_local_prometheus(out_parquet: Path, container: str = "ar-imms-prome
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch lightweight real evaluation dataset subsets")
     parser.add_argument("--data-root", default=".local-data")
-    parser.add_argument("--max-rcaeval-cases", type=int, default=30)
+    parser.add_argument("--max-rcaeval-cases", type=int, default=500)
+    parser.add_argument("--max-rcaeval-mb", type=int, default=250)
     args = parser.parse_args()
 
     root = Path(args.data_root)
@@ -205,7 +267,11 @@ def main() -> int:
         summary["loghub"] = {"error": str(exc)}
         print(f"WARN: LogHub fetch failed: {exc}", file=sys.stderr)
 
-    summary["rcaeval"] = fetch_rcaeval_subset(raw_root / "rcaeval", max_cases=args.max_rcaeval_cases)
+    summary["rcaeval"] = fetch_rcaeval_subset(
+        raw_root / "rcaeval",
+        max_cases=args.max_rcaeval_cases,
+        max_bytes=max(1, args.max_rcaeval_mb) * 1024 * 1024,
+    )
     summary["live_prometheus_rows"] = snapshot_local_prometheus(
         root / "telemetry" / "v1" / "live-prom" / "part-000.parquet"
     )

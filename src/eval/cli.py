@@ -75,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     p_es.add_argument("--release-id", default="rel-local-eval")
     p_es.add_argument("--mlflow-uri", default="")
     p_es.add_argument("--rcaeval-dir", default="")
+    p_es.add_argument("--max-rcaeval-cases", type=int, default=500)
     p_es.add_argument("--smd-dir", default="")
     p_es.add_argument("--loghub-file", default="")
     p_es.add_argument("--parquet-prefix", default="telemetry/v1")
@@ -108,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
             smd_dir = Path(args.smd_dir) if args.smd_dir else None
             loghub_file = Path(args.loghub_file) if args.loghub_file else None
             cases = [
-                *load_rcaeval_subset(store, root_dir=rcaeval_dir, enrichment_path=enrichment),
+                *load_rcaeval_subset(store, root_dir=rcaeval_dir, max_cases=args.max_rcaeval_cases, enrichment_path=enrichment),
                 *load_smd_subset(store, root_dir=smd_dir, enrichment_path=enrichment),
                 *load_loghub_subset(store, log_file=loghub_file, enrichment_path=enrichment),
                 *load_live_r2_normal_snapshot(store, parquet_prefix=args.parquet_prefix, enrichment_path=enrichment),
