@@ -65,3 +65,48 @@ def causal_delta(values: np.ndarray, lag: int) -> np.ndarray:
         if not np.isnan(values[i]) and not np.isnan(values[i - k]):
             out[i] = float(values[i] - values[i - k])
     return out
+
+
+def causal_ewma_slope(
+    values: np.ndarray,
+    alpha: float = 0.3,
+    window_steps: int = 4,
+) -> np.ndarray:
+    """Strictly causal rate-of-rise of the trailing EWMA over ``window_steps``.
+
+    Designed for slow thermal drift and sustained resource ramp-ups where
+    instantaneous Z-score breaches fire late. Perturbing samples at indices
+    ``j > i`` never changes output at index ``i``.
+
+    Args:
+        values: 1-D numeric series (may contain NaNs for missing observations).
+        alpha: EWMA smoothing factor in ``(0, 1]``.
+        window_steps: Positive lag step count used to compute the slope.
+
+    Returns:
+        Array of the same length containing the causal EWMA slope per step.
+    """
+    n = len(values)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+    a = float(min(1.0, max(1e-3, alpha)))
+    lag = max(1, int(window_steps))
+
+    ewma = np.full(n, np.nan, dtype=np.float64)
+    prev = np.nan
+    for i in range(n):
+        x = values[i]
+        if np.isnan(x):
+            ewma[i] = prev
+            continue
+        if np.isnan(prev):
+            prev = float(x)
+        else:
+            prev = a * float(x) + (1.0 - a) * prev
+        ewma[i] = prev
+
+    for i in range(lag, n):
+        if not np.isnan(ewma[i]) and not np.isnan(ewma[i - lag]):
+            out[i] = float((ewma[i] - ewma[i - lag]) / lag)
+    return out

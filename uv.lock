@@ -274,6 +274,7 @@ runtime = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "langgraph" },
+    { name = "nats-py" },
     { name = "qdrant-client" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -299,6 +300,7 @@ requires-dist = [
     { name = "langgraph", marker = "extra == 'runtime'", specifier = ">=0.2.0" },
     { name = "matplotlib", marker = "extra == 'eval'", specifier = ">=3.9.0" },
     { name = "mlflow", marker = "extra == 'eval'", specifier = ">=2.17.0" },
+    { name = "nats-py", marker = "extra == 'runtime'", specifier = ">=2.9.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "pandas", marker = "extra == 'eval'", specifier = ">=2.2.0" },
     { name = "pyarrow", specifier = ">=17.0.0" },
@@ -2583,6 +2585,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bd/9c/99e9985bc677f8ec846638c3ba2bc359ffa26f73bf5e598168b5dcfcd39d/narwhals-2.31.0.tar.gz", hash = "sha256:f41ade477d3e252841b2dc89b6085933f598560859fc32413f8b0dab636a8aec", size = 798666, upload-time = "2026-12-08T16:39:52.325Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c5/2f/297c88698964b0d8453bd95848228729418334c2754fdeecb0f1de3a4e44/narwhals-2.31.0-py3-none-any.whl", hash = "sha256:0c24d825592f8dee23e9fc869d7a129456481f6e7708def3091d04f68efafde6", size = 510583, upload-time = "2026-12-08T16:39:50.454Z" },
+]
+
+[[package]]
+name = "nats-py"
+version = "2.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ad/81/bb848a2b1a78e65be0a1127c6b3554fb3dffd9106111a21f7a466ef032a6/nats_py-2.17.0.tar.gz", hash = "sha256:d231b0915567777e283b3553dbe6b35df450c9ffaba65c8a6ca11e6a622bcc07", size = 83960, upload-time = "2026-11-17T14:09:21.97Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/5a/dbc821dce27cf8f322f36fc99ad2b5c61d37f0b6a96604077aae892ccffb/nats_py-2.17.0-py3-none-any.whl", hash = "sha256:fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e", size = 97786, upload-time = "2026-11-17T14:09:20.486Z" },
 ]
 
 [[package]]

@@ -29,7 +29,7 @@ DATASET_ID ?= ds-synth-01
 EVAL_ID ?= eval-synth-01
 COMPACT_ARGS ?= --dry-run
 
-.PHONY: help build-sink test-go test-py test-m1 py-sync lint-arch run-agent run-sink compact-local compact-r2 run-local-p2 e2e-local up down check clean
+.PHONY: help build-sink test-go test-py test-m1 test-p2 test-p3 test-p5 eval-snapshots fetch-subsets eval-real-subsets test-contracts export-schemas index-runbooks up-qdrant py-sync lint-arch run-agent run-sink compact-local compact-r2 run-local-p2 e2e-local up down check clean
 
 help:
 	@echo "AR-IMMS Data Platform & AI Runtime - Available targets:"
@@ -38,6 +38,16 @@ help:
 	@echo "  make py-sync      Install/sync Python dev environment via uv"
 	@echo "  make test-py      Run all Python tests (pytest)"
 	@echo "  make test-m1      Run M1 Go + DuckDB contract + lint-arch tests"
+	@echo "  make test-contracts Run versioned contracts/v1 invariant tests"
+	@echo "  make test-p2      Run SnapshotBuilder and arimms_dp snapshot pipeline tests"
+	@echo "  make test-p3      Run Qdrant hybrid RAG and LangGraph orchestrator tests"
+	@echo "  make test-p5      Run Phase 5 flywheel, feature promotion, adapter, and eval tests"
+	@echo "  make eval-snapshots Run unified snapshot eval across subset real datasets"
+	@echo "  make fetch-subsets Download compact SMD/LogHub + live Prometheus Parquet subsets"
+	@echo "  make eval-real-subsets Run snapshot eval over fetched real dataset subsets"
+	@echo "  make index-runbooks Index definitions/runbooks into Qdrant (QDRANT_URL=http://127.0.0.1:6333)"
+	@echo "  make up-qdrant    Start local Qdrant vector store via Compose"
+	@echo "  make export-schemas Export v1 JSON Schemas (SCHEMA_OUT_DIR=../shared-docs/contracts/internal/ai-sre/v1)"
 	@echo "  make lint-arch    Enforce 4-layer import-linter boundaries"
 	@echo "  make run-agent    Start FastAPI ai-runtime locally on :8090"
 	@echo "  make run-sink     Build and run telemetry-sink locally"
@@ -68,8 +78,42 @@ lint-arch:
 test-m1: test-go lint-arch
 	uv run pytest tests/test_m1_parquet_duckdb_contract.py -v
 
+SCHEMA_OUT_DIR ?= ../shared-docs/contracts/internal/ai-sre/v1
+
+test-contracts:
+	uv run pytest tests/test_contracts_v1.py -v
+
+test-p2: lint-arch
+	uv run pytest tests/test_snapshot_builder.py tests/test_arimms_dp_snapshot_pipeline.py -v
+
+QDRANT_URL ?= http://127.0.0.1:6333
+
+test-p3: lint-arch
+	uv run pytest tests/test_knowledge_qdrant.py tests/test_ai_runtime_orchestrator.py -v
+
+test-p5: lint-arch
+	uv run pytest tests/test_feedback_flywheel.py tests/test_feature_promotion.py tests/test_dataset_adapters.py tests/test_snapshot_eval_and_release.py -v
+
+eval-snapshots:
+	uv run arimms-dp eval-snapshots --data-root $(DATA_ROOT) --definitions definitions --release-id rel-local-eval
+
+fetch-subsets:
+	uv run python scripts/fetch_eval_subsets.py --data-root $(DATA_ROOT)
+
+eval-real-subsets:
+	uv run arimms-dp eval-snapshots --data-root $(DATA_ROOT) --definitions definitions --release-id rel-real-subsets --report-out eval-real-subsets-report.json --rcaeval-dir $(DATA_ROOT)/raw_datasets/rcaeval --smd-dir $(DATA_ROOT)/raw_datasets/smd --loghub-file $(DATA_ROOT)/raw_datasets/loghub/HDFS_2k.log --mlflow-uri sqlite:///$(DATA_ROOT)/mlflow.db
+
+index-runbooks:
+	uv run python -c "from pathlib import Path; from knowledge.indexer import KnowledgeIndexer; s = KnowledgeIndexer(qdrant_url='$(QDRANT_URL)').index_runbooks_dir(Path('definitions/runbooks')); print(s)"
+
+up-qdrant:
+	docker compose -f compose.yaml up -d qdrant
+
+export-schemas:
+	uv run python -c "from pathlib import Path; from contracts.compat import export_v1_json_schemas; print('\n'.join(str(p) for p in export_v1_json_schemas(Path('$(SCHEMA_OUT_DIR)'))))"
+
 run-agent:
-	uv run uvicorn ai_runtime.app:app --host 0.0.0.0 --port 8090
+	uv run uvicorn snapshot_builder.server:app --host 0.0.0.0 --port 8090
 
 run-sink: build-sink
 	$(SINK_BIN)

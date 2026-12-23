@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contracts.manifest import IncidentCase
+from contracts.v1 import IncidentCaseV1 as IncidentCase
 from knowledge.indexer import IndexStats, KnowledgeIndexer
 
 
