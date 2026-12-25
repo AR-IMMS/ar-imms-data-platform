@@ -584,3 +584,80 @@ def test_pipeline_causal_strength_reads_numeric_causal_z_without_regex() -> None
     )
     assert _finding_causal_strength(f_num) > _finding_causal_strength(f_str_only)
     assert round(_finding_causal_strength(f_str_only), 4) == 0.6
+
+
+def test_pipeline_computes_horizon_relative_staleness_lag() -> None:
+    """Stale telemetry (>120s behind horizon end) must report real lag_s, never 0.0."""
+    from contracts.v1 import (
+        AssetGraphSnapshotV1,
+        IncidentSnapshotV1,
+        SnapshotHorizonsV1,
+    )
+
+    meso_end = _T0_MS + 300_000
+    micro_end = _T0_MS + 300_000
+    snap = IncidentSnapshotV1(
+        snapshot_id="snap-stale-01",
+        incident_id="inc-stale-01",
+        t_true_start_ms=_T0_MS,
+        sha256="0" * 64,
+        horizons=SnapshotHorizonsV1(
+            micro=HorizonWindowV1(start_ms=_T0_MS - 300_000, end_ms=micro_end),
+            meso=HorizonWindowV1(start_ms=_T0_MS - 3_600_000, end_ms=meso_end, step_s=15),
+            macro=HorizonWindowV1(
+                start_ms=_T0_MS - 90_000_000,
+                end_ms=_T0_MS - 86_400_000,
+                step_s=60,
+            ),
+        ),
+        asset_graph=AssetGraphSnapshotV1(
+            graph_version="agv-stale",
+            generated_at="2026-12-20T10:05:00Z",
+            nodes=[
+                AssetGraphNodeV1(
+                    ref="asset:fresh",
+                    kind="asset",
+                    id="fresh",
+                    name="Fresh",
+                    asset_type="NODE",
+                    labels={"node_id": "node-fresh"},
+                ),
+                AssetGraphNodeV1(
+                    ref="asset:stale",
+                    kind="asset",
+                    id="stale",
+                    name="Stale",
+                    asset_type="NODE",
+                    labels={"node_id": "node-stale"},
+                ),
+            ],
+            edges=[],
+        ),
+    )
+
+    metrics_meso = [
+        {"ts_ms": meso_end - 30_000, "asset_ref": "asset:fresh", "metric_name": "cpu", "value": 0.2},
+        # 50 minutes (3000s) before meso_end -> stale!
+        {"ts_ms": meso_end - 3_000_000, "asset_ref": "asset:stale", "metric_name": "cpu", "value": 0.2},
+    ]
+    logs_micro = [
+        {"ts_ms": micro_end - 10_000, "asset_ref": "asset:fresh", "severity": "INFO", "body": "ok"},
+        {"ts_ms": micro_end - 180_000, "asset_ref": "asset:stale", "severity": "INFO", "body": "old"},
+    ]
+
+    bundle = run_arimms_dp(
+        snap,
+        metrics_meso=metrics_meso,
+        metrics_macro_baseline=[],
+        logs_micro=logs_micro,
+        traces_micro=[],
+        change_events_meso=[],
+    )
+
+    assert "asset:fresh:metrics" not in bundle.missing_data
+    assert "asset:fresh:logs" not in bundle.missing_data
+    assert "asset:stale:metrics" in bundle.missing_data
+    assert "asset:stale:logs" in bundle.missing_data
+    assert bundle.ext["staleness_s"]["asset:stale:metrics"] == 3000.0
+    assert bundle.ext["staleness_s"]["asset:stale:logs"] == 180.0
+    assert "asset:fresh:metrics" not in bundle.ext["staleness_s"]
