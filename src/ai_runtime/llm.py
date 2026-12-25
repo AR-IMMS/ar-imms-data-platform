@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
@@ -35,6 +36,18 @@ class NoopLLMProvider:
     ) -> dict[str, Any]:
         _ = (req, evidence, knowledge)
         raise RuntimeError("LLM synthesizer not configured")
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(num))
 
 
 class GeminiLLMProvider:
@@ -96,6 +109,12 @@ class GeminiLLMProvider:
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
             raise RuntimeError("Gemini API returned non-object JSON")
+        usage = data.get("usageMetadata")
+        if isinstance(usage, dict):
+            parsed["_usage"] = {
+                "prompt_tokens": _safe_nonneg_int(usage.get("promptTokenCount")),
+                "completion_tokens": _safe_nonneg_int(usage.get("candidatesTokenCount")),
+            }
         return parsed
 
 

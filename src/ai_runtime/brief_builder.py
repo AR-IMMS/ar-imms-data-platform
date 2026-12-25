@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from typing import Any
+
 from ai_runtime.llm import BriefSynthesizerLLM
 from contracts.common import EvidenceRef
 from contracts.v1 import (
@@ -11,6 +14,18 @@ from contracts.v1 import (
     InvestigationRequestV1,
     KnowledgeAnswerV1,
 )
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(num))
 
 
 def _collect_verified_refs(
@@ -77,7 +92,12 @@ def build_incident_brief(
     verified_refs = _collect_verified_refs(snapshot, evidence, knowledge)
 
     feature_set_hash = evidence.ext.get("feature_set_hash")
-    brief_ext = {"feature_set_hash": feature_set_hash} if feature_set_hash else {}
+    brief_ext: dict[str, object] = {}
+    if feature_set_hash:
+        brief_ext["feature_set_hash"] = feature_set_hash
+    raw_staleness = evidence.ext.get("staleness_s")
+    if isinstance(raw_staleness, dict) and raw_staleness:
+        brief_ext["staleness_s"] = dict(raw_staleness)
 
     # Abstain when neither telemetry anomalies nor relevant runbooks exist.
     if not evidence.findings and knowledge.abstained:
@@ -117,6 +137,12 @@ def build_incident_brief(
             cand_worklog = str(synth.get("worklog_draft") or "").strip()
             if cand_worklog:
                 worklog = cand_worklog
+            raw_usage = synth.get("_usage")
+            if isinstance(raw_usage, dict):
+                brief_ext["llm_usage"] = {
+                    "prompt_tokens": _safe_nonneg_int(raw_usage.get("prompt_tokens")),
+                    "completion_tokens": _safe_nonneg_int(raw_usage.get("completion_tokens")),
+                }
             # Filter any LLM-returned query refs against actually verified refs to block hallucination.
             if isinstance(synth.get("evidence_query_refs"), list) and synth["evidence_query_refs"]:
                 allowed = {r.query_ref for r in verified_refs}

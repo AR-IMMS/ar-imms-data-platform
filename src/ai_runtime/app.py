@@ -10,12 +10,14 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -60,6 +62,56 @@ def _resolve_callback_url(req: InvestigationRequestV1) -> str | None:
     return None
 
 
+_DIAGNOSTIC_PHRASE_RE = re.compile(
+    r"\b(?:packet\s+drops?|oom\s+kills?|connection\s+resets?|recent\s+reboots?|"
+    r"restart\s+counts?|lock\s+contention|maintenance\s+windows?)\b",
+    re.IGNORECASE,
+)
+_HIGH_RISK_STEP_RE = re.compile(
+    r"\b(?:reboot|power\s+cycle|power[\s-]?off|poweroff|shut\s*down|failover|"
+    r"drain|evacuate|isolate|kill|terminate|delete|drop|reset|reimage|"
+    r"replace\s+hardware|disconnect|cut\s+power)\b",
+    re.IGNORECASE,
+)
+_MEDIUM_RISK_STEP_RE = re.compile(
+    r"\b(?:restart|reload|roll\s*back|scale|throttle|cordon|quarantine|lock|"
+    r"maintenance|patch|upgrade|modify|update\s+config|clear\s+cache|flush|rotate)\b",
+    re.IGNORECASE,
+)
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(num))
+
+
+def _classify_checklist_step_risk(step_text: str) -> Literal["LOW", "MEDIUM", "HIGH"]:
+    """Conservatively classify remediation step risk from action keywords."""
+    scrubbed = _DIAGNOSTIC_PHRASE_RE.sub(" ", step_text)
+    if _HIGH_RISK_STEP_RE.search(scrubbed):
+        return "HIGH"
+    if _MEDIUM_RISK_STEP_RE.search(scrubbed):
+        return "MEDIUM"
+    return "LOW"
+
+
+def _normalize_observation(value: float | str | None) -> float | str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    text = str(value).strip()
+    return text[:256] if text else None
+
+
 def to_core_investigation_callback(
     req: InvestigationRequestV1,
     brief: IncidentBriefV1,
@@ -83,6 +135,8 @@ def to_core_investigation_callback(
         for h in brief.hypotheses
     ]
 
+    raw_staleness = brief.ext.get("staleness_s")
+    staleness_map = raw_staleness if isinstance(raw_staleness, dict) else {}
     missing_data: list[dict[str, Any]] = []
     for item in brief.missing_data:
         raw = str(item).strip()
@@ -92,12 +146,19 @@ def to_core_investigation_callback(
             asset_ref, signal = raw.rsplit(":", 1)
         else:
             asset_ref, signal = (req.asset_ref or "incident"), raw
+        lag_val = staleness_map.get(raw)
+        is_stale = (
+            isinstance(lag_val, (int, float))
+            and not isinstance(lag_val, bool)
+            and math.isfinite(float(lag_val))
+            and float(lag_val) >= 0.0
+        )
         missing_data.append(
             {
                 "asset_ref": asset_ref[:256] or "incident",
                 "signal": signal[:200] or "unknown",
-                "status": "missing_data",
-                "staleness_s": None,
+                "status": "stale" if is_stale else "missing_data",
+                "staleness_s": max(0.0, float(lag_val)) if is_stale else None,
             }
         )
 
@@ -108,9 +169,9 @@ def to_core_investigation_callback(
     checklist_draft = [
         {
             "step_id": f"step-{idx + 1}",
-            "title": str(step).strip()[:500],
+            "title": (step_title := str(step).strip()[:500]),
             "runbook_ref": first_runbook,
-            "risk": "LOW",
+            "risk": _classify_checklist_step_risk(step_title),
         }
         for idx, step in enumerate(brief.checklist)
         if str(step).strip()
@@ -128,6 +189,8 @@ def to_core_investigation_callback(
             "onset_at": f.onset_at,
             "score": float(f.score),
             "deviation": f.deviation[:500],
+            "observed": _normalize_observation(f.observed),
+            "baseline": _normalize_observation(f.baseline),
         }
         for f in brief.timeline[:50]
     ]
@@ -141,6 +204,11 @@ def to_core_investigation_callback(
         for c in brief.citations[:20]
         if str(c.get("doc_id") or "").strip()
     ]
+    raw_usage = brief.ext.get("llm_usage")
+    llm_usage = raw_usage if isinstance(raw_usage, dict) else {}
+    prompt_tokens = _safe_nonneg_int(llm_usage.get("prompt_tokens"))
+    completion_tokens = _safe_nonneg_int(llm_usage.get("completion_tokens"))
+
     return {
         "investigation_id": req.investigation_id or f"inv-{req.incident_id}",
         "model": model[:200],
@@ -160,8 +228,8 @@ def to_core_investigation_callback(
         "checklist_draft": checklist_draft,
         "cost": {
             "tool_calls": max(1, len(brief.evidence_refs)),
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
             "wall_clock_ms": max(0, int(wall_clock_ms)),
         },
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
