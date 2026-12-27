@@ -23,6 +23,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Resp
 
 from ai_runtime.llm import BriefSynthesizerLLM, GeminiLLMProvider
 from ai_runtime.orchestrator import run_investigation
+from ai_runtime.scheduling import SchedulingSynthesizerLLM, create_scheduling_router
 from contracts.v1 import IncidentBriefV1, InvestigationRequestV1, SnapshotProviderPort
 from knowledge.retriever import KnowledgeRetriever
 
@@ -220,10 +221,14 @@ def create_app(
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
     llm: BriefSynthesizerLLM | None = None,
+    scheduling_llm: SchedulingSynthesizerLLM | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
     service = FastAPI(title="AR-IMMS AI Runtime", version="0.2.0", lifespan=lifespan)
+    service.include_router(
+        create_scheduling_router(retriever=retriever, llm=scheduling_llm)
+    )
 
     @service.get("/healthz")
     def healthz() -> dict[str, str]:
