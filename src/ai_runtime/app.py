@@ -175,15 +175,25 @@ def _post_callback(url: str, payload: dict[str, Any]) -> None:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(payload).encode("utf-8")
-    cb_req = Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urlopen(cb_req, timeout=15.0) as resp:  # noqa: S310
-            logger.info("Callback delivered url=%s status=%s", url, resp.status)
-    except HTTPError as exc:
-        detail = exc.read(300).decode("utf-8", errors="replace")
-        logger.warning("Callback rejected url=%s status=%s detail=%s", url, exc.code, detail)
-    except URLError as exc:
-        logger.warning("Callback failed url=%s reason=%s", url, exc.reason)
+    for attempt in (1, 2):
+        cb_req = Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urlopen(cb_req, timeout=15.0) as resp:  # noqa: S310
+                logger.info("Callback delivered url=%s status=%s", url, resp.status)
+                return
+        except HTTPError as exc:
+            detail = exc.read(300).decode("utf-8", errors="replace")
+            if exc.code >= 500 and attempt == 1:
+                logger.warning("Callback transient HTTP %s url=%s; retrying", exc.code, url)
+                continue
+            logger.warning("Callback rejected url=%s status=%s detail=%s", url, exc.code, detail)
+            return
+        except URLError as exc:
+            if attempt == 1:
+                logger.warning("Callback network error url=%s (%s); retrying", url, exc.reason)
+                continue
+            logger.warning("Callback failed url=%s reason=%s", url, exc.reason)
+            return
 
 
 def _execute_and_build(

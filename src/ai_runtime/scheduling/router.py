@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
@@ -13,17 +14,21 @@ from ai_runtime.scheduling.agent import (
     run_proactive_scan,
     run_proposal_request,
 )
+from ai_runtime.scheduling.solver import format_utc
 from ai_runtime.scheduling.synthesizer import (
     GeminiSchedulingLLMProvider,
     SchedulingKnowledgePort,
     SchedulingSynthesizerLLM,
 )
 from contracts.v1.scheduling import (
+    ProposalCallbackMode,
+    ProposalCallbackStatus,
     SchedulingAcceptedResponseV1,
     SchedulingProposalCallbackV1,
     SchedulingProposalRequestV1,
     SchedulingScanRequestV1,
     SchedulingScanSyncResponseV1,
+    SynthesisMode,
 )
 
 logger = logging.getLogger(__name__)
@@ -122,8 +127,35 @@ def create_scheduling_router(
                         cb,
                         idempotency_key=f"prp-cb:{req.proposal_id}",
                     )
-                except Exception:
+                except Exception as exc:
                     logger.exception("Background proposal failed proposal=%s", req.proposal_id)
+                    try:
+                        failed_cb = SchedulingProposalCallbackV1(
+                            schema_version="1.0",
+                            callback_mode=ProposalCallbackMode.UPDATE_EXISTING,
+                            proposal_id=req.proposal_id,
+                            scan_id=None,
+                            trigger_source=None,
+                            urgency=None,
+                            target_asset_refs=None,
+                            event_time_utc=req.event_time_utc,
+                            ingested_time_utc=format_utc(datetime.now(timezone.utc)),
+                            status=ProposalCallbackStatus.FAILED,
+                            synthesis_mode=SynthesisMode.DETERMINISTIC_FALLBACK,
+                            fallback_reason_code=None,
+                            candidate_slots=[],
+                            rationale=None,
+                            checklist_draft=[],
+                            citations=[],
+                            abstain_reason=f"Background proposal failed: {type(exc).__name__}",
+                        )
+                        post_scheduling_callback(
+                            callback_url,
+                            failed_cb,
+                            idempotency_key=f"prp-cb-fail:{req.proposal_id}",
+                        )
+                    except Exception:
+                        logger.exception("Failed to deliver FAILED callback proposal=%s", req.proposal_id)
 
             background_tasks.add_task(_bg)
             response.status_code = 202

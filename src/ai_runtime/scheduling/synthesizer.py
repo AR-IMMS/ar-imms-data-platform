@@ -397,19 +397,25 @@ def synthesize_proposal(
             citations=citations,
         )
 
+    valid_citation_ids = {c.source_id for c in citations}
     checklist: list[ChecklistDraftItemV1] = []
     raw_items = raw.get("checklist_draft") or raw.get("checklist") or []
     if isinstance(raw_items, list):
         for idx, item in enumerate(raw_items[:12], start=1):
             if isinstance(item, dict):
                 title = str(item.get("title") or "").strip()
-                runbook_ref = item.get("runbook_ref")
+                raw_ref = item.get("runbook_ref")
+                verified_ref = (
+                    str(raw_ref)[:512]
+                    if raw_ref and str(raw_ref) in valid_citation_ids
+                    else None
+                )
                 if title:
                     checklist.append(
                         ChecklistDraftItemV1(
                             step_id=f"step-{idx}",
                             title=title[:500],
-                            runbook_ref=str(runbook_ref)[:512] if runbook_ref else None,
+                            runbook_ref=verified_ref,
                         )
                     )
             elif isinstance(item, str) and item.strip():

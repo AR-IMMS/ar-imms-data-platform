@@ -24,8 +24,7 @@ from contracts.v1 import (
 from knowledge.retriever import KnowledgeRetriever
 
 MAX_ROUNDS = 2
-MAX_TOOL_CALLS = 16
-DEADLINE_SECONDS = 90
+DEADLINE_SECONDS = 80
 
 
 class _InvestigationState(TypedDict, total=False):
