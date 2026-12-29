@@ -23,9 +23,19 @@ from urllib.request import Request, urlopen
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
+from ai_runtime.harness import (
+    CoreBackendReadOnlyClient,
+    SreAgentHarness,
+    ToolRegistry,
+    build_default_sre_tool_registry,
+)
 from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
 from contracts.v1 import (
+    ChatRequestV1,
+    ChatResponseV1,
+    DriftStorePort,
+    HarnessEventV1,
     IncidentBriefV1,
     InvestigationJobStorePort,
     InvestigationJobV1,
@@ -33,6 +43,8 @@ from contracts.v1 import (
     LLMClientPort,
     SnapshotProviderPort,
 )
+from knowledge.embedder import create_embedder_from_env
+from knowledge.feedback_consumer import render_prometheus_drift_metrics
 from knowledge.retriever import KnowledgeRetriever
 
 logger = logging.getLogger(__name__)
@@ -443,14 +455,47 @@ def create_app(
     retriever: KnowledgeRetriever | None = None,
     llm: LLMClientPort | None = None,
     job_store: InvestigationJobStorePort | None = None,
+    tool_registry: ToolRegistry | None = None,
+    drift_store: DriftStorePort | None = None,
+    core_client: CoreBackendReadOnlyClient | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
     service = FastAPI(title="AR-IMMS AI Runtime", version="0.2.0", lifespan=lifespan)
 
+    def _resolve_retriever() -> KnowledgeRetriever:
+        return retriever or KnowledgeRetriever(
+            qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+            embedder=create_embedder_from_env(),
+        )
+
+    def _resolve_tool_registry() -> ToolRegistry:
+        if tool_registry is not None:
+            return tool_registry
+        active_core = core_client
+        if active_core is None:
+            base = (
+                os.environ.get("CORE_BACKEND_URL", "").strip()
+                or os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
+            )
+            if base:
+                active_core = CoreBackendReadOnlyClient(base)
+        return build_default_sre_tool_registry(
+            core_client=active_core,
+            retriever=_resolve_retriever(),
+        )
+
     @service.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "ai-runtime"}
+
+    @service.get("/metrics")
+    def metrics() -> Response:
+        snapshot = drift_store.snapshot() if drift_store is not None else {}
+        return Response(
+            content=render_prometheus_drift_metrics(snapshot),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @service.get("/v1/investigations/{investigation_id}/status")
     def get_investigation_status(
@@ -560,6 +605,71 @@ def create_app(
             )
             _post_callback(callback_url, payload)
         return brief
+
+    @service.post("/v1/chat")
+    def chat(
+        req: ChatRequestV1,
+        background_tasks: BackgroundTasks,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        sync: bool = Query(default=False),
+    ) -> dict[str, Any] | ChatResponseV1:
+        _verify_dispatch_token(authorization)
+        active_llm = llm if llm is not None else create_llm_client_from_env()
+        harness = SreAgentHarness(_resolve_tool_registry(), llm=active_llm)
+        callback_url = (req.event_callback_url or "").strip() or None
+
+        if callback_url and not sync:
+            def _emit_cb(ev: HarnessEventV1) -> None:
+                _post_json_with_retry(
+                    callback_url,
+                    {
+                        "event": ev.event,
+                        "summary": ev.summary,
+                        "payload": ev.payload,
+                        "timestamp": ev.timestamp,
+                    },
+                    max_attempts=2,
+                    base_delay_s=0.3,
+                )
+
+            def _run_chat_bg() -> None:
+                try:
+                    chat_resp = harness.run_chat(req, on_event=_emit_cb)
+                    _post_json_with_retry(
+                        callback_url,
+                        {
+                            "event": "answer.final",
+                            "summary": "Hoàn tất trả lời.",
+                            "payload": chat_resp.model_dump(),
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        max_attempts=4,
+                        base_delay_s=1.0,
+                    )
+                except Exception as exc:
+                    logger.exception("Background chat failed run_id=%s", req.run_id)
+                    _post_json_with_retry(
+                        callback_url,
+                        {
+                            "event": "run.failed",
+                            "summary": f"Lỗi xử lý yêu cầu: {type(exc).__name__}",
+                            "payload": {"error": f"{type(exc).__name__}: {exc}"},
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        max_attempts=3,
+                        base_delay_s=0.5,
+                    )
+
+            background_tasks.add_task(_run_chat_bg)
+            response.status_code = 202
+            return {
+                "accepted": True,
+                "run_id": req.run_id,
+                "session_id": req.session_id,
+            }
+
+        return harness.run_chat(req)
 
     return service
 

@@ -11,9 +11,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from ai_runtime.app import create_app, execute_investigation_job
-from contracts.v1 import InvestigationJobStorePort
-from knowledge.feedback_consumer import FeedbackFlywheelConsumer, subscribe_feedback_nats
+from ai_runtime.harness import CoreBackendReadOnlyClient
+from contracts.v1 import DriftStorePort, InvestigationJobStorePort
+from knowledge.embedder import create_embedder_from_env
+from knowledge.feedback_consumer import (
+    FeedbackFlywheelConsumer,
+    InMemoryDriftStore,
+    MongoDriftStore,
+    subscribe_feedback_nats,
+)
 from knowledge.indexer import KnowledgeIndexer
+from knowledge.retriever import KnowledgeRetriever
 from snapshot_builder.job_store import InMemoryInvestigationJobStore, MongoInvestigationJobStore
 from snapshot_builder.provider import default_snapshot_provider_from_env
 
@@ -33,8 +41,30 @@ def _build_job_store_from_env() -> InvestigationJobStorePort:
     return InMemoryInvestigationJobStore()
 
 
+def _build_drift_store_from_env() -> DriftStorePort:
+    mongo_uri = os.environ.get("MONGODB_URI", "").strip()
+    if mongo_uri:
+        try:
+            db_name = os.environ.get("MONGODB_DB_NAME", "ar_imms_core").strip() or "ar_imms_core"
+            store = MongoDriftStore(mongo_uri, db_name=db_name)
+            logger.info("Initialized MongoDriftStore db=%s", db_name)
+            return store
+        except Exception as exc:
+            logger.warning("Falling back to InMemoryDriftStore (mongo error): %s", exc)
+    return InMemoryDriftStore()
+
+
 _SNAPSHOT_PROVIDER = default_snapshot_provider_from_env()
 _JOB_STORE = _build_job_store_from_env()
+_DRIFT_STORE = _build_drift_store_from_env()
+_EMBEDDER = create_embedder_from_env()
+_QDRANT_URL = os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
+_RETRIEVER = KnowledgeRetriever(qdrant_url=_QDRANT_URL, embedder=_EMBEDDER)
+_CORE_BASE_URL = (
+    os.environ.get("CORE_BACKEND_URL", "").strip()
+    or os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
+)
+_CORE_CLIENT = CoreBackendReadOnlyClient(_CORE_BASE_URL) if _CORE_BASE_URL else None
 
 
 async def _job_recovery_loop(stop_event: asyncio.Event) -> None:
@@ -67,8 +97,9 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             qdrant_url = os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
             consumer = FeedbackFlywheelConsumer(
-                indexer=KnowledgeIndexer(qdrant_url=qdrant_url),
+                indexer=KnowledgeIndexer(qdrant_url=_QDRANT_URL, embedder=_EMBEDDER),
                 collection=os.environ.get("QDRANT_INCIDENTS_COLLECTION", "incident_cases"),
+                drift_store=_DRIFT_STORE,
             )
             nc = await subscribe_feedback_nats(
                 nats_url,
@@ -100,6 +131,9 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = create_app(
     snapshot_provider=_SNAPSHOT_PROVIDER,
+    retriever=_RETRIEVER,
     job_store=_JOB_STORE,
+    drift_store=_DRIFT_STORE,
+    core_client=_CORE_CLIENT,
     lifespan=_lifespan,
 )
