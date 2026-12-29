@@ -245,8 +245,23 @@ class GeminiEmbedderProvider:
         return [self.embed(t) for t in texts]
 
 
-def create_embedder(config: EmbedderConfigV1) -> HybridEmbedder:
-    """Instantiate a configured ``HybridEmbedder`` with safe offline fallback."""
+def create_embedder(
+    config: EmbedderConfigV1,
+    *,
+    allow_hash_fallback: bool | None = None,
+) -> HybridEmbedder:
+    """Instantiate a configured ``HybridEmbedder`` with optional fail-closed guard."""
+    if allow_hash_fallback is None:
+        raw_fb = os.environ.get("EMBEDDER_ALLOW_HASH_FALLBACK", "true").strip().lower()
+        if raw_fb in {"1", "true", "yes"}:
+            allow_hash_fallback = True
+        elif raw_fb in {"0", "false", "no"}:
+            allow_hash_fallback = False
+        else:
+            raise ValueError(
+                f"Invalid EMBEDDER_ALLOW_HASH_FALLBACK value: {raw_fb!r} "
+                "(expected true/false/1/0/yes/no)"
+            )
     if config.provider == "local_hash":
         return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     if config.provider == "fastembed_local":
@@ -256,6 +271,11 @@ def create_embedder(config: EmbedderConfigV1) -> HybridEmbedder:
                 sparse_buckets=config.sparse_buckets,
             )
         except Exception as exc:
+            if not allow_hash_fallback:
+                raise RuntimeError(
+                    f"fastembed_local unavailable and EMBEDDER_ALLOW_HASH_FALLBACK=false: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             logger.warning(
                 "fastembed_local unavailable (%s: %s); falling back to LocalHybridEmbedder",
                 type(exc).__name__,

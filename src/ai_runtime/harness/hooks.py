@@ -61,8 +61,8 @@ class PreToolHook:
                 f"Per-run call limit ({policy.max_calls_per_run}) reached for '{tool_name}'.",
             )
 
-        if policy.required_permissions and context.allowed_permissions:
-            granted = set(context.allowed_permissions)
+        if policy.required_permissions:
+            granted = set(context.allowed_permissions or ())
             missing = [p for p in policy.required_permissions if p not in granted]
             if missing:
                 return (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import time
@@ -323,9 +324,17 @@ class SreAgentHarness:
                     f"{tc.name} {'hoàn tất' if res.ok else f'lỗi ({res.error_code})'}",
                     {"tool": tc.name, "ok": res.ok},
                 )
+                raw_tool_json = json.dumps(res.model_dump(), ensure_ascii=False, default=str)
+                safe_tool_json = re.sub(
+                    r"<\s*/?\s*untrusted_data",
+                    lambda m: r"\u003c" + m.group(0)[1:],
+                    raw_tool_json,
+                    flags=re.IGNORECASE,
+                )
+                safe_tool_name = html.escape(tc.name, quote=True)
                 wrapped = (
-                    f"<untrusted_data tool=\"{tc.name}\">\n"
-                    f"{json.dumps(res.model_dump(), ensure_ascii=False, default=str)}\n"
+                    f"<untrusted_data tool=\"{safe_tool_name}\">\n"
+                    f"{safe_tool_json}\n"
                     "</untrusted_data>"
                 )
                 messages.append(

@@ -111,6 +111,20 @@ def test_pluggable_embedder_adapters_and_fallback(monkeypatch: pytest.MonkeyPatc
     fallback = create_embedder(EmbedderConfigV1(provider="fastembed_local"))
     assert isinstance(fallback, LocalHybridEmbedder)
 
+    # When fallback is disabled, fastembed failure must fail closed.
+    monkeypatch.setenv("EMBEDDER_ALLOW_HASH_FALLBACK", "false")
+    with pytest.raises(RuntimeError, match="EMBEDDER_ALLOW_HASH_FALLBACK=false"):
+        create_embedder(EmbedderConfigV1(provider="fastembed_local"))
+
+    # Typos or unrecognized values must fail closed rather than silently enabling fallback.
+    monkeypatch.setenv("EMBEDDER_ALLOW_HASH_FALLBACK", "fasle")
+    with pytest.raises(ValueError, match="Invalid EMBEDDER_ALLOW_HASH_FALLBACK"):
+        create_embedder(EmbedderConfigV1(provider="fastembed_local"))
+
+    monkeypatch.setenv("EMBEDDER_ALLOW_HASH_FALLBACK", "0")
+    with pytest.raises(RuntimeError, match="EMBEDDER_ALLOW_HASH_FALLBACK=false"):
+        create_embedder(EmbedderConfigV1(provider="fastembed_local"))
+
 
 def test_drift_store_and_prometheus_export() -> None:
     client = QdrantClient(":memory:")
