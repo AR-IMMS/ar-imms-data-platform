@@ -257,3 +257,77 @@ def test_brief_marks_rag_abstained_when_findings_exist_without_runbook() -> None
     assert brief.abstain_reason == "No matching runbook found"
     assert brief.checklist == []
     assert len(brief.timeline) == 1
+
+
+def test_adaptive_stop_policy_early_stop_and_budget_limits() -> None:
+    import time as _time
+    from ai_runtime.orchestrator import evaluate_stop_condition
+    from contracts.v1 import AnomalyFindingV1, IncidentSnapshotV1, InvestigationBudgetV1, SnapshotArtifactURIsV1, SnapshotHorizonsV1, HorizonWindowV1, AssetGraphSnapshotV1
+
+    def _snap(missing: list[str] | None = None) -> IncidentSnapshotV1:
+        w = HorizonWindowV1(start_ms=0, end_ms=60_000, step_s=15)
+        return IncidentSnapshotV1(
+            snapshot_id="snap-test",
+            incident_id="inc-test",
+            triggered_at="2026-12-20T10:00:00Z",
+            t_true_start_ms=0,
+            horizons=SnapshotHorizonsV1(micro=w, meso=w, macro=w),
+            asset_graph=AssetGraphSnapshotV1(graph_version="v1", generated_at="2026-12-20T10:00:00Z"),
+            artifacts=SnapshotArtifactURIsV1(),
+            missing_sources=missing or [],
+            sha256="abc",
+        )
+
+    now = _time.monotonic()
+    budget = InvestigationBudgetV1(
+        max_rounds=4,
+        max_tool_calls=10,
+        max_total_tokens=1000,
+        min_confidence_to_stop=0.75,
+        min_corroborated_signals=2,
+    )
+    ev = EvidenceBundleV1(
+        incident_id="inc-test",
+        findings=[
+            AnomalyFindingV1(asset_ref="asset:a", signal_type="metric", signal_name="cpu", onset_at="2026-12-20T10:00:00Z", score=0.9, deviation="z=5"),
+            AnomalyFindingV1(asset_ref="asset:a", signal_type="log", signal_name="oom", onset_at="2026-12-20T10:00:05Z", score=0.8, deviation="err"),
+        ],
+        rca_hypotheses=[{"root_asset_ref": "asset:a", "confidence": 0.85}],
+    )
+    know = KnowledgeAnswerV1(abstained=True)
+
+    # Sufficient multi-signal evidence -> stops early in round 1.
+    d1 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev, "knowledge": know, "tool_calls_used": 3, "tokens_used": 100},
+        budget,
+        now_ts=now,
+    )
+    assert d1.should_stop is True
+    assert d1.reason == "SUFFICIENT_EVIDENCE"
+
+    # Missing baseline -> does NOT stop early in round 1.
+    d2 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev.model_copy(update={"missing_data": ["macro_baseline_fallback"]}), "knowledge": know, "tool_calls_used": 3, "tokens_used": 100},
+        budget,
+        now_ts=now,
+    )
+    assert d2.should_stop is False
+
+    # Round 2 with no new findings/citations -> stops with NO_NEW_INFORMATION.
+    d3 = evaluate_stop_condition(
+        {"round": 2, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev.model_copy(update={"rca_hypotheses": [{"root_asset_ref": "asset:a", "confidence": 0.4}]}), "knowledge": know, "tool_calls_used": 5, "tokens_used": 100, "prev_findings_count": 2, "prev_citations_count": 0},
+        budget,
+        now_ts=now,
+    )
+    assert d3.should_stop is True
+    assert d3.reason == "NO_NEW_INFORMATION"
+
+    # Budget token cap hit.
+    d4 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev, "knowledge": know, "tool_calls_used": 3, "tokens_used": 1200},
+        budget,
+        now_ts=now,
+    )
+    assert d4.should_stop is True
+    assert d4.reason == "BUDGET_MAX_TOKENS"
+
