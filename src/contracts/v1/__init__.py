@@ -8,7 +8,15 @@ from contracts.v1.investigation import (
     InvestigationRequestV1,
     KnowledgeAnswerV1,
 )
-from contracts.v1.knowledge import IncidentCaseV1, RunbookChunkV1
+from contracts.v1.knowledge import (
+    DriftStorePort,
+    EmbedderConfigV1,
+    IncidentCaseV1,
+    KnowledgeDomain,
+    KnowledgeLinkV1,
+    RunbookChunkV1,
+    SyncStatsV1,
+)
 from contracts.v1.llm import (
     LLMClientPort,
     LLMMessage,
@@ -50,6 +58,8 @@ __all__ = [
     "AssetGraphEdgeV1",
     "AssetGraphNodeV1",
     "AssetGraphSnapshotV1",
+    "DriftStorePort",
+    "EmbedderConfigV1",
     "EvidenceBundleV1",
     "EvidenceRequestV1",
     "FeedbackLabel",
@@ -64,6 +74,8 @@ __all__ = [
     "InvestigationRequestV1",
     "JobStatus",
     "KnowledgeAnswerV1",
+    "KnowledgeDomain",
+    "KnowledgeLinkV1",
     "LLMClientPort",
     "LLMMessage",
     "LLMProviderConfig",
@@ -84,4 +96,5 @@ __all__ = [
     "SnapshotSignalSource",
     "StopDecisionV1",
     "StopReason",
+    "SyncStatsV1",
 ]
