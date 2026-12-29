@@ -214,18 +214,30 @@ def test_callback_preserves_observed_baseline_usage_staleness_and_step_risk():
     assert _classify_checklist_step_risk("Power cycle PDU outlet A2") == "HIGH"
 
     class _UsageLLM:
-        def synthesize(self, req, evidence, knowledge):
-            _ = (req, evidence, knowledge)
-            return {
-                "summary": "High CPU on srv-01.",
-                "checklist": [
-                    "Inspect top CPU consumers",
-                    "Restart runaway worker service",
-                    "Drain and reboot srv-01 if hung",
-                ],
-                "worklog_draft": "Investigated CPU spike.",
-                "_usage": {"prompt_tokens": 312, "completion_tokens": 88},
-            }
+        provider_name = "gemini"
+        model_name = "gemini-2.5-flash"
+
+        def generate_structured(self, messages, *, json_schema, schema_name, temperature=None, max_tokens=None):
+            from contracts.v1 import LLMResponse, LLMUsage
+
+            _ = (messages, json_schema, schema_name, temperature, max_tokens)
+            return LLMResponse(
+                parsed_json={
+                    "summary": "High CPU on srv-01.",
+                    "checklist": [
+                        "Inspect top CPU consumers",
+                        "Restart runaway worker service",
+                        "Drain and reboot srv-01 if hung",
+                    ],
+                    "worklog_draft": "Investigated CPU spike.",
+                },
+                model=self.model_name,
+                provider=self.provider_name,
+                usage=LLMUsage(prompt_tokens=312, completion_tokens=88, total_tokens=400),
+            )
+
+        def generate_with_tools(self, messages, *, tools, temperature=None, max_tokens=None):
+            raise NotImplementedError
 
     req = InvestigationRequestV1(
         incident_id="inc-meta-1",
@@ -291,14 +303,26 @@ def test_callback_handles_edge_cases_for_tokens_staleness_and_risk_keywords():
     assert _classify_checklist_step_risk("Shut down and power-off faulty node") == "HIGH"
 
     class _PartialMalformedUsageLLM:
-        def synthesize(self, req, evidence, knowledge):
-            _ = (req, evidence, knowledge)
-            return {
-                "summary": "Summary ok.",
-                "checklist": ["Inspect logs"],
-                "worklog_draft": "Worklog ok.",
-                "_usage": {"prompt_tokens": 250, "completion_tokens": float("inf")},
-            }
+        provider_name = "gemini"
+        model_name = "gemini-2.5-flash"
+
+        def generate_structured(self, messages, *, json_schema, schema_name, temperature=None, max_tokens=None):
+            from contracts.v1 import LLMResponse, LLMUsage
+
+            _ = (messages, json_schema, schema_name, temperature, max_tokens)
+            return LLMResponse(
+                parsed_json={
+                    "summary": "Summary ok.",
+                    "checklist": ["Inspect logs"],
+                    "worklog_draft": "Worklog ok.",
+                },
+                model=self.model_name,
+                provider=self.provider_name,
+                usage=LLMUsage(prompt_tokens=250, completion_tokens=0, total_tokens=250),
+            )
+
+        def generate_with_tools(self, messages, *, tools, temperature=None, max_tokens=None):
+            raise NotImplementedError
 
     req = InvestigationRequestV1(
         incident_id="inc-edge-1",
@@ -317,7 +341,16 @@ def test_callback_handles_edge_cases_for_tokens_staleness_and_risk_keywords():
         KnowledgeAnswerV1(abstained=False, action_checklist=["Inspect logs"]),
         llm=_PartialMalformedUsageLLM(),
     )
-    cb = to_core_investigation_callback(req, brief, model="gemini-2.5-flash", wall_clock_ms=100)
+    # Inject malformed completion_tokens into brief.ext to test callback sanitization directly.
+    brief_inf = brief.model_copy(
+        update={
+            "ext": {
+                **brief.ext,
+                "llm_usage": {"prompt_tokens": 250, "completion_tokens": float("inf")},
+            }
+        }
+    )
+    cb = to_core_investigation_callback(req, brief_inf, model="gemini-2.5-flash", wall_clock_ms=100)
 
     # Malformed completion_tokens must not wipe out prompt_tokens.
     assert cb["cost"]["prompt_tokens"] == 250
