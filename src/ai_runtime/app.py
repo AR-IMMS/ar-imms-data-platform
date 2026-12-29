@@ -27,6 +27,8 @@ from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
 from contracts.v1 import (
     IncidentBriefV1,
+    InvestigationJobStorePort,
+    InvestigationJobV1,
     InvestigationRequestV1,
     LLMClientPort,
     SnapshotProviderPort,
@@ -241,21 +243,169 @@ def to_core_investigation_callback(
     }
 
 
-def _post_callback(url: str, payload: dict[str, Any]) -> None:
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _resolve_failure_callback_url(callback_url: str | None, investigation_id: str | None) -> str | None:
+    if not callback_url or not investigation_id:
+        return None
+    return f"{callback_url.rstrip('/')}/{investigation_id}/fail"
+
+
+def _post_json_with_retry(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 4,
+    base_delay_s: float = 1.0,
+    timeout_s: float = 15.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str | None]:
     headers = {"Content-Type": "application/json"}
     token = os.environ.get("MONITORING_SRE_AGENT_TOKEN", "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(payload).encode("utf-8")
-    cb_req = Request(url, data=body, headers=headers, method="POST")
+
+    last_error: str | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        cb_req = Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urlopen(cb_req, timeout=timeout_s) as resp:  # noqa: S310
+                logger.info("Callback delivered url=%s status=%s attempt=%d", url, resp.status, attempt)
+                return True, None
+        except HTTPError as exc:
+            detail = exc.read(300).decode("utf-8", errors="replace")
+            last_error = f"HTTP {exc.code}: {detail}"
+            if exc.code not in _RETRYABLE_HTTP_STATUSES:
+                logger.warning("Callback permanently rejected url=%s status=%s", url, exc.code)
+                return False, last_error
+            logger.warning(
+                "Callback transient HTTP error url=%s status=%s attempt=%d/%d",
+                url,
+                exc.code,
+                attempt,
+                max_attempts,
+            )
+        except (URLError, TimeoutError, OSError) as exc:
+            last_error = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
+            logger.warning(
+                "Callback network error url=%s attempt=%d/%d error=%s",
+                url,
+                attempt,
+                max_attempts,
+                last_error,
+            )
+        if attempt < max_attempts:
+            sleep_fn(base_delay_s * (2 ** (attempt - 1)))
+    return False, last_error
+
+
+def _post_callback(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 4,
+    base_delay_s: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    ok, _ = _post_json_with_retry(
+        url,
+        payload,
+        max_attempts=max_attempts,
+        base_delay_s=base_delay_s,
+        sleep_fn=sleep_fn,
+    )
+    return ok
+
+
+def _post_failure_callback(
+    url: str,
+    *,
+    failure_code: str,
+    message: str,
+    retryable: bool = False,
+    max_attempts: int = 3,
+    base_delay_s: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    payload = {
+        "failure_code": failure_code[:128],
+        "message": message[:1000],
+        "retryable": retryable,
+        "failed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    ok, _ = _post_json_with_retry(
+        url,
+        payload,
+        max_attempts=max_attempts,
+        base_delay_s=base_delay_s,
+        sleep_fn=sleep_fn,
+    )
+    return ok
+
+
+def execute_investigation_job(
+    job: InvestigationJobV1,
+    *,
+    job_store: InvestigationJobStorePort,
+    snapshot_provider: SnapshotProviderPort | None,
+    retriever: KnowledgeRetriever | None,
+    llm: LLMClientPort | None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run a claimed durable job, retrying callback delivery and reporting failures early."""
+    req = InvestigationRequestV1.model_validate(job.request_payload)
+    callback_url = job.callback_url
+    fail_url = _resolve_failure_callback_url(callback_url, req.investigation_id)
+
     try:
-        with urlopen(cb_req, timeout=15.0) as resp:  # noqa: S310
-            logger.info("Callback delivered url=%s status=%s", url, resp.status)
-    except HTTPError as exc:
-        detail = exc.read(300).decode("utf-8", errors="replace")
-        logger.warning("Callback rejected url=%s status=%s detail=%s", url, exc.code, detail)
-    except URLError as exc:
-        logger.warning("Callback failed url=%s reason=%s", url, exc.reason)
+        if job.status == "CALLBACK_PENDING" and job.callback_payload is not None:
+            payload = job.callback_payload
+        else:
+            brief, used_model, elapsed_ms = _execute_and_build(
+                req,
+                snapshot_provider=snapshot_provider,
+                retriever=retriever,
+                llm=llm,
+            )
+            payload = to_core_investigation_callback(
+                req, brief, model=used_model, wall_clock_ms=elapsed_ms
+            )
+            job_store.mark_callback_pending(job.job_id, payload)
+
+        if callback_url:
+            delivered = _post_callback(callback_url, payload, sleep_fn=sleep_fn)
+            if not delivered:
+                err = "Callback delivery exhausted retries"
+                if fail_url:
+                    _post_failure_callback(
+                        fail_url,
+                        failure_code="CALLBACK_DELIVERY_FAILED",
+                        message=err,
+                        retryable=True,
+                        sleep_fn=sleep_fn,
+                    )
+                job_store.mark_failed(job.job_id, err, requeue=False)
+                return
+
+        job_store.mark_completed(job.job_id)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        logger.exception(
+            "Background investigation failed incident=%s investigation=%s",
+            req.incident_id,
+            req.investigation_id,
+        )
+        if fail_url:
+            _post_failure_callback(
+                fail_url,
+                failure_code="AGENT_EXECUTION_ERROR",
+                message=err,
+                retryable=False,
+                sleep_fn=sleep_fn,
+            )
+        job_store.mark_failed(job.job_id, err, requeue=False)
 
 
 def _execute_and_build(
@@ -292,6 +442,7 @@ def create_app(
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
     llm: LLMClientPort | None = None,
+    job_store: InvestigationJobStorePort | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
@@ -300,6 +451,19 @@ def create_app(
     @service.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "ai-runtime"}
+
+    @service.get("/v1/investigations/{investigation_id}/status")
+    def get_investigation_status(
+        investigation_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _verify_dispatch_token(authorization)
+        if job_store is None:
+            raise HTTPException(status_code=404, detail="Job store not configured")
+        job = job_store.get(investigation_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Investigation job not found")
+        return job.model_dump()
 
     @service.post("/v1/investigations")
     def investigate(
@@ -311,28 +475,72 @@ def create_app(
     ) -> dict[str, Any] | IncidentBriefV1:
         _verify_dispatch_token(authorization)
         callback_url = _resolve_callback_url(req)
+        inv_id = req.investigation_id or f"inv-{req.incident_id}"
 
         if callback_url and not sync:
-            def _run_bg() -> None:
-                try:
-                    brief, used_model, elapsed_ms = _execute_and_build(
-                        req,
+            if job_store is not None:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                job = job_store.enqueue(
+                    InvestigationJobV1(
+                        job_id=inv_id,
+                        incident_id=req.incident_id,
+                        status="QUEUED",
+                        request_payload=req.model_dump(),
+                        callback_url=callback_url,
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+
+                def _run_durable() -> None:
+                    claimed = job_store.claim_next("http-worker")
+                    target = claimed if claimed is not None else job
+                    execute_investigation_job(
+                        target,
+                        job_store=job_store,
                         snapshot_provider=snapshot_provider,
                         retriever=retriever,
                         llm=llm,
                     )
-                    payload = to_core_investigation_callback(
-                        req, brief, model=used_model, wall_clock_ms=elapsed_ms
-                    )
-                    _post_callback(callback_url, payload)
-                except Exception:
-                    logger.exception(
-                        "Background investigation failed incident=%s investigation=%s",
-                        req.incident_id,
-                        req.investigation_id,
-                    )
 
-            background_tasks.add_task(_run_bg)
+                background_tasks.add_task(_run_durable)
+            else:
+                def _run_bg() -> None:
+                    fail_url = _resolve_failure_callback_url(callback_url, req.investigation_id)
+                    try:
+                        brief, used_model, elapsed_ms = _execute_and_build(
+                            req,
+                            snapshot_provider=snapshot_provider,
+                            retriever=retriever,
+                            llm=llm,
+                        )
+                        payload = to_core_investigation_callback(
+                            req, brief, model=used_model, wall_clock_ms=elapsed_ms
+                        )
+                        delivered = _post_callback(callback_url, payload)
+                        if not delivered and fail_url:
+                            _post_failure_callback(
+                                fail_url,
+                                failure_code="CALLBACK_DELIVERY_FAILED",
+                                message="Callback delivery exhausted retries",
+                                retryable=True,
+                            )
+                    except Exception as exc:
+                        logger.exception(
+                            "Background investigation failed incident=%s investigation=%s",
+                            req.incident_id,
+                            req.investigation_id,
+                        )
+                        if fail_url:
+                            _post_failure_callback(
+                                fail_url,
+                                failure_code="AGENT_EXECUTION_ERROR",
+                                message=f"{type(exc).__name__}: {exc}",
+                                retryable=False,
+                            )
+
+                background_tasks.add_task(_run_bg)
+
             response.status_code = 202
             return {
                 "accepted": True,
