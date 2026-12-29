@@ -71,6 +71,7 @@ class KnowledgeRetriever:
         collection: str = "runbooks",
         asset_type: str | None = None,
         service: str | None = None,
+        domain: str | None = None,
         env: str | None = "prod",
         as_of_iso: str | None = None,
         limit: int = 5,
@@ -85,6 +86,13 @@ class KnowledgeRetriever:
                 models.FieldCondition(
                     key="asset_types",
                     match=models.MatchValue(value=asset_type.upper()),
+                )
+            )
+        if domain:
+            must_conditions.append(
+                models.FieldCondition(
+                    key="domain",
+                    match=models.MatchValue(value=domain.strip().lower()),
                 )
             )
         if service:
@@ -151,6 +159,7 @@ class KnowledgeRetriever:
         *,
         asset_type: str | None = None,
         service: str | None = None,
+        domain: str | None = None,
         env: str | None = "prod",
         as_of_iso: str | None = None,
         limit: int = 5,
@@ -161,6 +170,7 @@ class KnowledgeRetriever:
             collection="runbooks",
             asset_type=asset_type,
             service=service,
+            domain=domain,
             env=env,
             as_of_iso=as_of_iso,
             limit=limit,
@@ -170,6 +180,7 @@ class KnowledgeRetriever:
             collection="incident_cases",
             asset_type=asset_type,
             service=service,
+            domain=domain,
             env=env,
             as_of_iso=as_of_iso,
             limit=limit,
@@ -179,10 +190,12 @@ class KnowledgeRetriever:
             key=lambda h: (h["score"], h["lexical_overlap"]),
             reverse=True,
         )
+        is_semantic = bool(getattr(self.embedder, "is_semantic", False))
         grounded = [
             h
             for h in combined
-            if h["score"] >= self.min_score and h["lexical_overlap"] >= self.min_lexical_overlap
+            if h["score"] >= self.min_score
+            and (is_semantic or h["lexical_overlap"] >= self.min_lexical_overlap)
         ]
         if not grounded:
             return KnowledgeAnswerV1(

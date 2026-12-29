@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from contracts.v1 import IncidentCaseV1, OperatorFeedbackV1
+from contracts.v1 import DriftStorePort, IncidentCaseV1, OperatorFeedbackV1
 from knowledge.flywheel import promote_verified_incident
 from knowledge.indexer import KnowledgeIndexer
 
@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 FEEDBACK_NATS_SUBJECT = "incidents.feedback.submitted.v1"
 FEEDBACK_EVENT_TYPE = "incidents.feedback.submitted"
+DEFAULT_DRIFT_COLLECTION = "ai_feedback_drift_counters"
 
 GoldenArchiveCallback = Callable[[OperatorFeedbackV1, IncidentCaseV1], None]
 CaseContextResolver = Callable[[str], dict[str, Any]]
@@ -88,6 +89,98 @@ def parse_feedback_event(raw: dict[str, Any] | OperatorFeedbackV1) -> OperatorFe
     return OperatorFeedbackV1.model_validate(data)
 
 
+class InMemoryDriftStore:
+    """Thread-safe in-memory ``DriftStorePort`` for unit tests and local fallback."""
+
+    def __init__(self) -> None:
+        self._counters = DriftCounters()
+
+    def record(
+        self,
+        *,
+        label: str,
+        verified: bool,
+        indexed: bool,
+        incident_id: str,
+        domain: str = "general",
+    ) -> None:
+        _ = (incident_id, domain)
+        self._counters.record(label, verified=verified, indexed=indexed)
+
+    def snapshot(self) -> dict[str, int]:
+        return self._counters.as_dict()
+
+
+class MongoDriftStore:
+    """Persistent MongoDB ``DriftStorePort`` surviving service restarts."""
+
+    def __init__(
+        self,
+        mongodb_uri: str,
+        *,
+        db_name: str = "ar_imms_core",
+        collection_name: str = DEFAULT_DRIFT_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        if client is None:
+            from pymongo import MongoClient  # lazy optional dependency
+
+            client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
+        self._col = client[db_name][collection_name]
+
+    def record(
+        self,
+        *,
+        label: str,
+        verified: bool,
+        indexed: bool,
+        incident_id: str,
+        domain: str = "general",
+    ) -> None:
+        _ = (incident_id, domain)
+        inc: dict[str, int] = {}
+        if label in {"accurate", "false_positive", "wrong_rca", "unhelpful_checklist"}:
+            inc[label] = 1
+        inc["verified_total" if verified else "unverified_total"] = 1
+        if indexed:
+            inc["indexed_total"] = 1
+        self._col.update_one({"_id": "global"}, {"$inc": inc}, upsert=True)
+
+    def snapshot(self) -> dict[str, int]:
+        doc = self._col.find_one({"_id": "global"}) or {}
+        keys = (
+            "accurate",
+            "false_positive",
+            "wrong_rca",
+            "unhelpful_checklist",
+            "verified_total",
+            "unverified_total",
+            "indexed_total",
+        )
+        return {k: int(doc.get(k, 0)) for k in keys}
+
+
+def render_prometheus_drift_metrics(snapshot: dict[str, int]) -> str:
+    """Expose drift counters in Prometheus text exposition format."""
+    lines = [
+        "# HELP arimms_ai_feedback_total Total operator feedback events by category.",
+        "# TYPE arimms_ai_feedback_total counter",
+    ]
+    for label in ("accurate", "false_positive", "wrong_rca", "unhelpful_checklist"):
+        lines.append(f'arimms_ai_feedback_total{{label="{label}"}} {int(snapshot.get(label, 0))}')
+    lines.extend([
+        "# HELP arimms_ai_feedback_indexed_total Total verified feedback cases indexed into Qdrant.",
+        "# TYPE arimms_ai_feedback_indexed_total counter",
+        f'arimms_ai_feedback_indexed_total {int(snapshot.get("indexed_total", 0))}',
+        "# HELP arimms_ai_feedback_verified_total Total verified vs unverified feedback events.",
+        "# TYPE arimms_ai_feedback_verified_total counter",
+        f'arimms_ai_feedback_verified_total{{verified="true"}} {int(snapshot.get("verified_total", 0))}',
+        f'arimms_ai_feedback_verified_total{{verified="false"}} {int(snapshot.get("unverified_total", 0))}',
+        "",
+    ])
+    return "\n".join(lines)
+
+
 @dataclass
 class FeedbackFlywheelConsumer:
     """Processes operator feedback while preventing memory poisoning in Qdrant."""
@@ -97,6 +190,17 @@ class FeedbackFlywheelConsumer:
     golden_archive_cb: GoldenArchiveCallback | None = None
     context_resolver: CaseContextResolver | None = None
     drift: DriftCounters = field(default_factory=DriftCounters)
+    drift_store: DriftStorePort | None = None
+
+    def _record_drift(self, label: str, *, verified: bool, indexed: bool, incident_id: str) -> None:
+        self.drift.record(label, verified=verified, indexed=indexed)
+        if self.drift_store is not None:
+            try:
+                self.drift_store.record(
+                    label=label, verified=verified, indexed=indexed, incident_id=incident_id
+                )
+            except Exception as exc:
+                logger.warning("Persistent drift store record failed: %s", exc)
 
     def handle_event(
         self,
@@ -113,7 +217,7 @@ class FeedbackFlywheelConsumer:
         feedback = parse_feedback_event(raw_event)
 
         if not feedback.verified_by_engineer:
-            self.drift.record(feedback.label, verified=False, indexed=False)
+            self._record_drift(feedback.label, verified=False, indexed=False, incident_id=feedback.incident_id)
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -124,7 +228,7 @@ class FeedbackFlywheelConsumer:
             )
 
         if feedback.label == "false_positive":
-            self.drift.record(feedback.label, verified=True, indexed=False)
+            self._record_drift(feedback.label, verified=True, indexed=False, incident_id=feedback.incident_id)
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -136,7 +240,7 @@ class FeedbackFlywheelConsumer:
 
         root_cause = (feedback.confirmed_root_cause or "").strip()
         if not root_cause:
-            self.drift.record(feedback.label, verified=True, indexed=False)
+            self._record_drift(feedback.label, verified=True, indexed=False, incident_id=feedback.incident_id)
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -179,7 +283,7 @@ class FeedbackFlywheelConsumer:
             self.golden_archive_cb(feedback, case)
             archived = True
 
-        self.drift.record(feedback.label, verified=True, indexed=True)
+        self._record_drift(feedback.label, verified=True, indexed=True, incident_id=feedback.incident_id)
         return FeedbackOutcome(
             incident_id=feedback.incident_id,
             label=feedback.label,
