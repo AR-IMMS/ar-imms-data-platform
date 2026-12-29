@@ -9,7 +9,25 @@ from contracts.v1.investigation import (
     KnowledgeAnswerV1,
 )
 from contracts.v1.knowledge import IncidentCaseV1, RunbookChunkV1
+from contracts.v1.llm import (
+    LLMClientPort,
+    LLMMessage,
+    LLMProviderConfig,
+    LLMResponse,
+    LLMToolCall,
+    LLMToolSpec,
+    LLMUsage,
+)
 from contracts.v1.manifest import GoldenCaseGroundTruthV1, ReleaseManifestV1
+from contracts.v1.orchestration import (
+    InvestigationBudgetV1,
+    InvestigationJobStorePort,
+    InvestigationJobV1,
+    JobStatus,
+    MetricAvailabilityV1,
+    StopDecisionV1,
+    StopReason,
+)
 from contracts.v1.ports import SnapshotDataV1, SnapshotProviderPort
 from contracts.v1.snapshot import (
     ActiveEdgeKind,
@@ -40,8 +58,20 @@ __all__ = [
     "IncidentBriefV1",
     "IncidentCaseV1",
     "IncidentSnapshotV1",
+    "InvestigationBudgetV1",
+    "InvestigationJobStorePort",
+    "InvestigationJobV1",
     "InvestigationRequestV1",
+    "JobStatus",
     "KnowledgeAnswerV1",
+    "LLMClientPort",
+    "LLMMessage",
+    "LLMProviderConfig",
+    "LLMResponse",
+    "LLMToolCall",
+    "LLMToolSpec",
+    "LLMUsage",
+    "MetricAvailabilityV1",
     "OperatorFeedbackV1",
     "ReleaseManifestV1",
     "RequestedHorizon",
@@ -52,4 +82,6 @@ __all__ = [
     "SnapshotNodeKind",
     "SnapshotProviderPort",
     "SnapshotSignalSource",
+    "StopDecisionV1",
+    "StopReason",
 ]
