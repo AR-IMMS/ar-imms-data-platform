@@ -1,6 +1,17 @@
 """Major v1 contract package for AR-IMMS Data Platform and AI Runtime."""
 
 from contracts.v1.feedback import FeedbackLabel, OperatorFeedbackV1
+from contracts.v1.harness import (
+    ChatHistoryMessageV1,
+    ChatIntent,
+    ChatRequestV1,
+    ChatResponseV1,
+    HarnessEventV1,
+    HarnessStepLogV1,
+    ToolContextV1,
+    ToolPolicyV1,
+    ToolResultV1,
+)
 from contracts.v1.investigation import (
     AnomalyFindingV1,
     EvidenceBundleV1,
@@ -58,12 +69,18 @@ __all__ = [
     "AssetGraphEdgeV1",
     "AssetGraphNodeV1",
     "AssetGraphSnapshotV1",
+    "ChatHistoryMessageV1",
+    "ChatIntent",
+    "ChatRequestV1",
+    "ChatResponseV1",
     "DriftStorePort",
     "EmbedderConfigV1",
     "EvidenceBundleV1",
     "EvidenceRequestV1",
     "FeedbackLabel",
     "GoldenCaseGroundTruthV1",
+    "HarnessEventV1",
+    "HarnessStepLogV1",
     "HorizonWindowV1",
     "IncidentBriefV1",
     "IncidentCaseV1",
@@ -97,4 +114,7 @@ __all__ = [
     "StopDecisionV1",
     "StopReason",
     "SyncStatsV1",
+    "ToolContextV1",
+    "ToolPolicyV1",
+    "ToolResultV1",
 ]
