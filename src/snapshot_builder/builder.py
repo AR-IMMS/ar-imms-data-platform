@@ -313,6 +313,11 @@ class SnapshotBuilder:
         try:
             rows, refs = self.metrics_client.fetch_metrics(nodes, window)
             source_queries.extend(refs)
+            for item in getattr(self.metrics_client, "last_availability", []) or []:
+                if getattr(item, "status", "present") != "present":
+                    tag = f"metric_missing:{item.metric_name}"
+                    if tag not in missing_sources:
+                        missing_sources.append(tag)
             if not rows:
                 missing_sources.append(label)
                 return None

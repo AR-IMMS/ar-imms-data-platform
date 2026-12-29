@@ -1,0 +1,69 @@
+apiVersion: dp.ar-imms/v1
+kind: PromQLCatalog
+groups:
+  cpu:
+    - name: host.cpu.utilization
+      unit: ratio
+      description: "Host CPU busy ratio (0..1)"
+      asset_types: [NODE, SERVER]
+      query: '1 - avg by (node_id, host_name) (rate(system_cpu_time_seconds_total{{state="idle", node_id=~"{node_regex}"}}[{rate_window}]))'
+    - name: host.cpu.load_1m
+      unit: count
+      description: "1-minute host CPU load average"
+      asset_types: [NODE, SERVER]
+      query: 'avg by (node_id, host_name) (system_cpu_load_average_1m{{node_id=~"{node_regex}"}})'
+  memory:
+    - name: host.memory.utilization
+      unit: ratio
+      description: "Host memory utilization ratio (0..1)"
+      asset_types: [NODE, SERVER]
+      query: 'avg by (node_id, host_name) (system_memory_utilization_ratio{{node_id=~"{node_regex}"}})'
+  storage:
+    - name: host.filesystem.utilization
+      unit: ratio
+      description: "Highest filesystem utilization ratio across mounts"
+      asset_types: [NODE, SERVER]
+      query: 'max by (node_id, host_name) (system_filesystem_usage_bytes{{state="used", node_id=~"{node_regex}"}} / clamp_min(system_filesystem_usage_bytes{{node_id=~"{node_regex}"}}, 1))'
+    - name: host.filesystem.inodes_utilization
+      unit: ratio
+      description: "Highest inode utilization ratio across mounts"
+      asset_types: [NODE, SERVER]
+      query: 'max by (node_id, host_name) (1 - (node_filesystem_files_free{{node_id=~"{node_regex}"}} / clamp_min(node_filesystem_files{{node_id=~"{node_regex}"}}, 1)))'
+    - name: host.disk.io_bytes_per_sec
+      unit: bytes_per_sec
+      description: "Aggregate disk IO throughput (bytes/sec)"
+      asset_types: [NODE, SERVER]
+      query: 'sum by (node_id, host_name) (rate(system_disk_io_bytes_total{{node_id=~"{node_regex}"}}[{rate_window}]))'
+  network:
+    - name: host.network.packet_drop_rate
+      unit: packets_per_sec
+      description: "Dropped network packets per second"
+      asset_types: [NODE, SERVER]
+      query: 'sum by (node_id, host_name) (rate(system_network_dropped_total{{node_id=~"{node_regex}"}}[{rate_window}]))'
+    - name: host.network.error_rate
+      unit: packets_per_sec
+      description: "Network interface errors per second"
+      asset_types: [NODE, SERVER]
+      query: 'sum by (node_id, host_name) (rate(system_network_errors_total{{node_id=~"{node_regex}"}}[{rate_window}]))'
+  thermal_hardware:
+    - name: host.thermal.max_temp_c
+      unit: celsius
+      description: "Maximum reported CPU/chassis/hwmon temperature"
+      asset_types: [NODE, SERVER, COOLING]
+      query: 'max by (node_id, host_name) ({{__name__=~"(lhm_.*temperature.*|node_hwmon_temp_celsius|node_thermal_zone_temp)", node_id=~"{node_regex}"}})'
+    - name: host.hardware.fan_rpm
+      unit: rpm
+      description: "Maximum reported cooling fan speed"
+      asset_types: [NODE, SERVER, COOLING]
+      query: 'max by (node_id, host_name) ({{__name__=~"(lhm_.*fan.*|node_hwmon_fan_rpm)", node_id=~"{node_regex}"}})'
+  service_red:
+    - name: service.red.error_rate
+      unit: ratio
+      description: "Service RED error ratio from OTel spanmetrics"
+      asset_types: [NODE, SERVER, WORKLOAD]
+      query: 'sum by (node_id, service) (rate(traces_spanmetrics_calls_total{{status_code="STATUS_CODE_ERROR", node_id=~"{node_regex}"}}[{rate_window}])) / clamp_min(sum by (node_id, service) (rate(traces_spanmetrics_calls_total{{node_id=~"{node_regex}"}}[{rate_window}])), 0.001)'
+    - name: service.red.latency_p95_ms
+      unit: ms
+      description: "Service RED p95 latency in milliseconds"
+      asset_types: [NODE, SERVER, WORKLOAD]
+      query: '1000 * histogram_quantile(0.95, sum by (le, node_id, service) (rate(traces_spanmetrics_latency_bucket{{node_id=~"{node_regex}"}}[{rate_window}])))'
