@@ -85,10 +85,36 @@ class InvestigationJobStorePort(Protocol):
         lease_seconds: int = 120,
     ) -> InvestigationJobV1 | None: ...
 
-    def mark_callback_pending(self, job_id: str, payload: dict[str, Any]) -> None: ...
+    def claim_by_id(
+        self,
+        job_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+    ) -> InvestigationJobV1 | None: ...
 
-    def mark_completed(self, job_id: str) -> None: ...
+    def mark_callback_pending(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_attempts: int | None = None,
+    ) -> None: ...
 
-    def mark_failed(self, job_id: str, error: str, *, requeue: bool = False) -> None: ...
+    def mark_completed(
+        self,
+        job_id: str,
+        *,
+        expected_attempts: int | None = None,
+    ) -> None: ...
+
+    def mark_failed(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        requeue: bool = False,
+        expected_attempts: int | None = None,
+    ) -> None: ...
 
     def get(self, job_id: str) -> InvestigationJobV1 | None: ...

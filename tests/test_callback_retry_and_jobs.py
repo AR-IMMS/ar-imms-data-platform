@@ -125,6 +125,7 @@ def test_execute_job_reports_early_failure_callback(monkeypatch: pytest.MonkeyPa
 
 def test_status_endpoint_and_async_accept(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "tok-123")
+    monkeypatch.setenv("CORE_CALLBACK_BASE_URL", "http://core:8080")
     monkeypatch.setattr(app_mod, "execute_investigation_job", lambda *a, **k: None)
 
     store = InMemoryInvestigationJobStore()
@@ -147,3 +148,125 @@ def test_status_endpoint_and_async_accept(monkeypatch: pytest.MonkeyPatch) -> No
 
     missing = client.get("/v1/investigations/nope/status", headers=headers)
     assert missing.status_code == 404
+
+
+def test_claim_by_id_callback_pending_recovery_and_ssrf_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = InMemoryInvestigationJobStore()
+    j1 = store.enqueue(
+        InvestigationJobV1(
+            job_id="inv-a",
+            incident_id="inc-a",
+            status="QUEUED",
+            request_payload={"incident_id": "inc-a", "investigation_id": "inv-a"},
+            callback_url="http://core:8080/api/v1/incidents/inc-a/investigations",
+            created_at="2026-12-30T00:00:00Z",
+            updated_at="2026-12-30T00:00:00Z",
+        )
+    )
+    j2 = store.enqueue(
+        InvestigationJobV1(
+            job_id="inv-b",
+            incident_id="inc-b",
+            status="QUEUED",
+            request_payload={"incident_id": "inc-b", "investigation_id": "inv-b"},
+            callback_url="http://core:8080/api/v1/incidents/inc-b/investigations",
+            created_at="2026-12-30T00:00:01Z",
+            updated_at="2026-12-30T00:00:01Z",
+        )
+    )
+    claimed_b = store.claim_by_id(j2.job_id, "w1")
+    assert claimed_b is not None and claimed_b.job_id == "inv-b"
+    assert store.claim_by_id(j2.job_id, "w2") is None
+
+    # Expired CALLBACK_PENDING keeps status CALLBACK_PENDING when reclaimed.
+    store.mark_callback_pending(j2.job_id, {"hello": "world"})
+    with store._lock:
+        store._jobs[j2.job_id] = store._jobs[j2.job_id].model_copy(
+            update={"lease_until": "2020-01-01T00:00:00Z"}
+        )
+    assert store.claim_by_id(j1.job_id, "w1") is not None
+    reclaimed = store.claim_next("recovery-worker")
+    assert reclaimed is not None and reclaimed.job_id == "inv-b"
+    assert reclaimed.status == "CALLBACK_PENDING"
+    assert reclaimed.callback_payload == {"hello": "world"}
+
+    # Callback URL SSRF guard rejects origins outside CORE_CALLBACK_BASE_URL.
+    monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "tok-123")
+    monkeypatch.setenv("CORE_CALLBACK_BASE_URL", "http://core:8080")
+    client = TestClient(create_app(job_store=store))
+    bad = client.post(
+        "/v1/investigations",
+        headers={"Authorization": "Bearer tok-123"},
+        json={
+            "incident_id": "inc-ssrf",
+            "investigation_id": "inv-ssrf",
+            "callback_url": "http://169.254.169.254/latest/meta-data",
+        },
+    )
+    assert bad.status_code == 400
+    bad_chat = client.post(
+        "/v1/chat",
+        headers={"Authorization": "Bearer tok-123"},
+        json={
+            "run_id": "r-ssrf",
+            "session_id": "s-ssrf",
+            "message": "check node-a",
+            "event_callback_url": "http://evil.example/steal-token",
+        },
+    )
+    assert bad_chat.status_code == 400
+
+    # Malformed port, port 0, userinfo, and missing CORE_CALLBACK_BASE_URL must all return 400.
+    for bad_url in (
+        "http://core:99999/api/v1/incidents",
+        "http://core:0/api/v1/incidents",
+        "http://user:pass@core:8080/api/v1/incidents",
+        "http://[::1/api/v1/incidents",
+    ):
+        r = client.post(
+            "/v1/investigations",
+            headers={"Authorization": "Bearer tok-123"},
+            json={"incident_id": "inc-bad", "investigation_id": "inv-bad", "callback_url": bad_url},
+        )
+        assert r.status_code == 400, f"expected 400 for {bad_url}"
+
+    monkeypatch.delenv("CORE_CALLBACK_BASE_URL", raising=False)
+    monkeypatch.delenv("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", raising=False)
+    r_missing_base = client.post(
+        "/v1/investigations",
+        headers={"Authorization": "Bearer tok-123"},
+        json={
+            "incident_id": "inc-no-base",
+            "investigation_id": "inv-no-base",
+            "callback_url": "http://core:8080/api/v1/incidents",
+        },
+    )
+    assert r_missing_base.status_code == 400
+
+    # Verify exhausted expired jobs transition to FAILED and fencing prevents zombie overwrites.
+    fenced_store = InMemoryInvestigationJobStore()
+    fenced_store.enqueue(
+        InvestigationJobV1(
+            job_id="inv-fence",
+            incident_id="inc-fence",
+            status="QUEUED",
+            max_attempts=1,
+            request_payload={"incident_id": "inc-fence", "investigation_id": "inv-fence"},
+            created_at="2026-12-30T00:00:00Z",
+            updated_at="2026-12-30T00:00:00Z",
+        )
+    )
+    first_claim = fenced_store.claim_by_id("inv-fence", "w1")
+    assert first_claim is not None and first_claim.attempts == 1
+    fenced_store.mark_completed("inv-fence", expected_attempts=99)
+    still_running = fenced_store.get("inv-fence")
+    assert still_running is not None and still_running.status == "RUNNING"
+    with fenced_store._lock:
+        fenced_store._jobs["inv-fence"] = still_running.model_copy(
+            update={"lease_until": "2020-01-01T00:00:00Z"}
+        )
+    assert fenced_store.claim_next("recovery-worker") is None
+    exhausted = fenced_store.get("inv-fence")
+    assert exhausted is not None and exhausted.status == "FAILED"

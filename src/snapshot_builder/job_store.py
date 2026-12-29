@@ -10,6 +10,7 @@ from contracts.v1 import InvestigationJobStorePort, InvestigationJobV1
 
 DEFAULT_COLLECTION = "ai_investigation_jobs"
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+CALLBACK_PENDING_LEASE_SECONDS = 240
 
 
 def _utcnow() -> datetime:
@@ -45,6 +46,68 @@ class InMemoryInvestigationJobStore(InvestigationJobStorePort):
             self._jobs[job.job_id] = job
             return job
 
+    def _expire_exhausted_locked(self, now: datetime, now_iso: str) -> None:
+        for job_id, job in list(self._jobs.items()):
+            lease_dt = _parse_iso(job.lease_until)
+            if (
+                job.status in {"RUNNING", "CALLBACK_PENDING"}
+                and lease_dt is not None
+                and lease_dt <= now
+                and job.attempts >= job.max_attempts
+            ):
+                self._jobs[job_id] = job.model_copy(
+                    update={
+                        "status": "FAILED",
+                        "last_error": "Max attempts exhausted after lease expiration",
+                        "lease_until": None,
+                        "updated_at": now_iso,
+                    }
+                )
+
+    def _try_claim_locked(
+        self,
+        job: InvestigationJobV1,
+        now: datetime,
+        now_iso: str,
+        lease_iso: str,
+    ) -> InvestigationJobV1 | None:
+        lease_dt = _parse_iso(job.lease_until)
+        reclaimable_running = (
+            job.status == "RUNNING"
+            and lease_dt is not None
+            and lease_dt <= now
+            and job.attempts < job.max_attempts
+        )
+        reclaimable_callback = (
+            job.status == "CALLBACK_PENDING"
+            and lease_dt is not None
+            and lease_dt <= now
+            and job.attempts < job.max_attempts
+        )
+        if reclaimable_callback:
+            # Preserve CALLBACK_PENDING so worker retries delivery without re-running LLM.
+            updated = job.model_copy(
+                update={
+                    "attempts": job.attempts + 1,
+                    "updated_at": now_iso,
+                    "lease_until": lease_iso,
+                }
+            )
+            self._jobs[job.job_id] = updated
+            return updated
+        if job.status == "QUEUED" or reclaimable_running:
+            updated = job.model_copy(
+                update={
+                    "status": "RUNNING",
+                    "attempts": job.attempts + 1,
+                    "updated_at": now_iso,
+                    "lease_until": lease_iso,
+                }
+            )
+            self._jobs[job.job_id] = updated
+            return updated
+        return None
+
     def claim_next(
         self,
         worker_id: str,
@@ -54,46 +117,76 @@ class InMemoryInvestigationJobStore(InvestigationJobStorePort):
         _ = worker_id
         now = _utcnow()
         lease_iso = _iso(now + timedelta(seconds=max(5, lease_seconds)))
+        cb_lease_iso = _iso(now + timedelta(seconds=max(CALLBACK_PENDING_LEASE_SECONDS, lease_seconds)))
         now_iso = _iso(now)
         with self._lock:
-            for job_id, job in list(self._jobs.items()):
-                lease_dt = _parse_iso(job.lease_until)
-                reclaimable_running = (
-                    job.status == "RUNNING"
-                    and lease_dt is not None
-                    and lease_dt <= now
-                    and job.attempts < job.max_attempts
-                )
-                if job.status == "QUEUED" or reclaimable_running:
-                    updated = job.model_copy(
-                        update={
-                            "status": "RUNNING",
-                            "attempts": job.attempts + 1,
-                            "updated_at": now_iso,
-                            "lease_until": lease_iso,
-                        }
-                    )
-                    self._jobs[job_id] = updated
-                    return updated
+            self._expire_exhausted_locked(now, now_iso)
+            # Prioritize expired CALLBACK_PENDING jobs (compute already completed) to prevent starvation.
+            for job in list(self._jobs.values()):
+                if job.status == "CALLBACK_PENDING":
+                    claimed = self._try_claim_locked(job, now, now_iso, cb_lease_iso)
+                    if claimed is not None:
+                        return claimed
+            for job in list(self._jobs.values()):
+                if job.status != "CALLBACK_PENDING":
+                    claimed = self._try_claim_locked(job, now, now_iso, lease_iso)
+                    if claimed is not None:
+                        return claimed
         return None
 
-    def mark_callback_pending(self, job_id: str, payload: dict[str, Any]) -> None:
+    def claim_by_id(
+        self,
+        job_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+    ) -> InvestigationJobV1 | None:
+        _ = worker_id
+        now = _utcnow()
+        now_iso = _iso(now)
         with self._lock:
+            self._expire_exhausted_locked(now, now_iso)
             job = self._jobs.get(job_id)
             if job is None:
+                return None
+            eff_lease = (
+                max(CALLBACK_PENDING_LEASE_SECONDS, lease_seconds)
+                if job.status == "CALLBACK_PENDING"
+                else max(5, lease_seconds)
+            )
+            lease_iso = _iso(now + timedelta(seconds=eff_lease))
+            return self._try_claim_locked(job, now, now_iso, lease_iso)
+
+    def mark_callback_pending(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_attempts: int | None = None,
+    ) -> None:
+        now = _utcnow()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or (expected_attempts is not None and job.attempts != expected_attempts):
                 return
             self._jobs[job_id] = job.model_copy(
                 update={
                     "status": "CALLBACK_PENDING",
                     "callback_payload": payload,
-                    "updated_at": _iso(_utcnow()),
+                    "lease_until": _iso(now + timedelta(seconds=CALLBACK_PENDING_LEASE_SECONDS)),
+                    "updated_at": _iso(now),
                 }
             )
 
-    def mark_completed(self, job_id: str) -> None:
+    def mark_completed(
+        self,
+        job_id: str,
+        *,
+        expected_attempts: int | None = None,
+    ) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or (expected_attempts is not None and job.attempts != expected_attempts):
                 return
             self._jobs[job_id] = job.model_copy(
                 update={
@@ -104,10 +197,17 @@ class InMemoryInvestigationJobStore(InvestigationJobStorePort):
                 }
             )
 
-    def mark_failed(self, job_id: str, error: str, *, requeue: bool = False) -> None:
+    def mark_failed(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        requeue: bool = False,
+        expected_attempts: int | None = None,
+    ) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or (expected_attempts is not None and job.attempts != expected_attempts):
                 return
             next_status = "QUEUED" if requeue and job.attempts < job.max_attempts else "FAILED"
             self._jobs[job_id] = job.model_copy(
@@ -159,8 +259,9 @@ class MongoInvestigationJobStore(InvestigationJobStorePort):
         stored = self._col.find_one({"job_id": job.job_id})
         return self._to_model(stored) or job
 
-    def claim_next(
+    def _claim_matching(
         self,
+        base_filter: dict[str, Any],
         worker_id: str,
         *,
         lease_seconds: int = 120,
@@ -170,17 +271,62 @@ class MongoInvestigationJobStore(InvestigationJobStorePort):
         now = _utcnow()
         now_iso = _iso(now)
         lease_iso = _iso(now + timedelta(seconds=max(5, lease_seconds)))
-        doc = self._col.find_one_and_update(
+        cb_lease_iso = _iso(now + timedelta(seconds=max(CALLBACK_PENDING_LEASE_SECONDS, lease_seconds)))
+
+        # Fail expired jobs that have exhausted max_attempts so they never remain stuck.
+        self._col.update_many(
             {
-                "$or": [
-                    {"status": "QUEUED"},
-                    {
-                        "status": "RUNNING",
-                        "lease_until": {"$lte": now_iso},
-                        "$expr": {"$lt": ["$attempts", "$max_attempts"]},
-                    },
-                ]
+                **base_filter,
+                "status": {"$in": ["RUNNING", "CALLBACK_PENDING"]},
+                "lease_until": {"$lte": now_iso},
+                "$expr": {"$gte": ["$attempts", "$max_attempts"]},
             },
+            {
+                "$set": {
+                    "status": "FAILED",
+                    "last_error": "Max attempts exhausted after lease expiration",
+                    "lease_until": None,
+                    "updated_at": now_iso,
+                }
+            },
+        )
+
+        # Prioritize expired CALLBACK_PENDING jobs (compute already done) to prevent starvation.
+        cb_filter = {
+            **base_filter,
+            "status": "CALLBACK_PENDING",
+            "lease_until": {"$lte": now_iso},
+            "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+        }
+        cb_doc = self._col.find_one_and_update(
+            cb_filter,
+            {
+                "$set": {
+                    "worker_id": worker_id,
+                    "lease_until": cb_lease_iso,
+                    "updated_at": now_iso,
+                },
+                "$inc": {"attempts": 1},
+            },
+            sort=[("created_at", 1)],
+            return_document=ReturnDocument.AFTER,
+        )
+        if cb_doc is not None:
+            return self._to_model(cb_doc)
+
+        run_filter = {
+            **base_filter,
+            "$or": [
+                {"status": "QUEUED"},
+                {
+                    "status": "RUNNING",
+                    "lease_until": {"$lte": now_iso},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                },
+            ],
+        }
+        doc = self._col.find_one_and_update(
+            run_filter,
             {
                 "$set": {
                     "status": "RUNNING",
@@ -195,21 +341,57 @@ class MongoInvestigationJobStore(InvestigationJobStorePort):
         )
         return self._to_model(doc)
 
-    def mark_callback_pending(self, job_id: str, payload: dict[str, Any]) -> None:
+    def claim_next(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+    ) -> InvestigationJobV1 | None:
+        return self._claim_matching({}, worker_id, lease_seconds=lease_seconds)
+
+    def claim_by_id(
+        self,
+        job_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+    ) -> InvestigationJobV1 | None:
+        return self._claim_matching({"job_id": job_id}, worker_id, lease_seconds=lease_seconds)
+
+    def mark_callback_pending(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_attempts: int | None = None,
+    ) -> None:
+        now = _utcnow()
+        filt: dict[str, Any] = {"job_id": job_id}
+        if expected_attempts is not None:
+            filt["attempts"] = expected_attempts
         self._col.update_one(
-            {"job_id": job_id},
+            filt,
             {
                 "$set": {
                     "status": "CALLBACK_PENDING",
                     "callback_payload": payload,
-                    "updated_at": _iso(_utcnow()),
+                    "lease_until": _iso(now + timedelta(seconds=CALLBACK_PENDING_LEASE_SECONDS)),
+                    "updated_at": _iso(now),
                 }
             },
         )
 
-    def mark_completed(self, job_id: str) -> None:
+    def mark_completed(
+        self,
+        job_id: str,
+        *,
+        expected_attempts: int | None = None,
+    ) -> None:
+        filt: dict[str, Any] = {"job_id": job_id}
+        if expected_attempts is not None:
+            filt["attempts"] = expected_attempts
         self._col.update_one(
-            {"job_id": job_id},
+            filt,
             {
                 "$set": {
                     "status": "COMPLETED",
@@ -220,13 +402,23 @@ class MongoInvestigationJobStore(InvestigationJobStorePort):
             },
         )
 
-    def mark_failed(self, job_id: str, error: str, *, requeue: bool = False) -> None:
+    def mark_failed(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        requeue: bool = False,
+        expected_attempts: int | None = None,
+    ) -> None:
         now_iso = _iso(_utcnow())
+        filt: dict[str, Any] = {"job_id": job_id}
+        if expected_attempts is not None:
+            filt["attempts"] = expected_attempts
         if requeue:
-            doc = self._col.find_one({"job_id": job_id})
+            doc = self._col.find_one(filt)
             if doc and int(doc.get("attempts", 0)) < int(doc.get("max_attempts", 3)):
                 self._col.update_one(
-                    {"job_id": job_id},
+                    filt,
                     {
                         "$set": {
                             "status": "QUEUED",
@@ -238,7 +430,7 @@ class MongoInvestigationJobStore(InvestigationJobStorePort):
                 )
                 return
         self._col.update_one(
-            {"job_id": job_id},
+            filt,
             {
                 "$set": {
                     "status": "FAILED",

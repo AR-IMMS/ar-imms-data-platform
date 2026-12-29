@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from ai_runtime.app import create_app, execute_investigation_job
 from ai_runtime.harness import CoreBackendReadOnlyClient
+from ai_runtime.llm import create_llm_client_from_env
 from contracts.v1 import DriftStorePort, InvestigationJobStorePort
 from knowledge.embedder import create_embedder_from_env
 from knowledge.feedback_consumer import (
@@ -70,6 +71,7 @@ _CORE_CLIENT = CoreBackendReadOnlyClient(_CORE_BASE_URL) if _CORE_BASE_URL else 
 async def _job_recovery_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
+            active_llm = create_llm_client_from_env()
             job = await asyncio.to_thread(_JOB_STORE.claim_next, "recovery-worker")
             if job is not None:
                 await asyncio.to_thread(
@@ -77,8 +79,8 @@ async def _job_recovery_loop(stop_event: asyncio.Event) -> None:
                     job,
                     job_store=_JOB_STORE,
                     snapshot_provider=_SNAPSHOT_PROVIDER,
-                    retriever=None,
-                    llm=None,
+                    retriever=_RETRIEVER,
+                    llm=active_llm,
                 )
                 continue
         except Exception as exc:

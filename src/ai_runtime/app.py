@@ -8,10 +8,12 @@ background NATS feedback flywheel worker, launch via ``snapshot_builder.server:a
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
+import posixpath
 import re
 import time
 from collections.abc import Callable
@@ -19,7 +21,10 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+_STDLIB_URLOPEN = urlopen
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
@@ -70,6 +75,79 @@ def _verify_dispatch_token(authorization: str | None) -> None:
     provided = authorization.split(" ", 1)[1].strip()
     if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid bearer dispatch token")
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        raise HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
+
+
+def _normalized_origin_and_path(url: str) -> tuple[tuple[str, str, int], str] | None:
+    try:
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if raw_port is None:
+        port = 443 if scheme == "https" else 80
+    elif 1 <= raw_port <= 65535:
+        port = raw_port
+    else:
+        return None
+    host = parsed.hostname.lower()
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    path = parsed.path or "/"
+    return (scheme, host, port), path
+
+
+def _validate_callback_url(url: str) -> str:
+    parsed = _normalized_origin_and_path(url)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Invalid callback URL scheme, host, port, or userinfo")
+    origin, path = parsed
+    allowed_base = os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
+    if not allowed_base:
+        allow_dev = os.environ.get("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if allow_dev:
+            return url
+        raise HTTPException(
+            status_code=400,
+            detail="CORE_CALLBACK_BASE_URL is required to validate callback URLs (fail-closed)",
+        )
+    allowed_parsed = _normalized_origin_and_path(allowed_base)
+    if allowed_parsed is None:
+        raise HTTPException(status_code=400, detail="CORE_CALLBACK_BASE_URL is invalid")
+    allowed_origin, allowed_path = allowed_parsed
+    if origin != allowed_origin:
+        raise HTTPException(status_code=400, detail="Callback URL origin not allowed")
+    prefix = allowed_path.rstrip("/")
+    if prefix:
+        norm_path = posixpath.normpath(unquote(path))
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        if not (norm_path == prefix or norm_path.startswith(prefix + "/")):
+            raise HTTPException(status_code=400, detail="Callback URL path prefix not allowed")
+    return url
 
 
 def _resolve_callback_url(req: InvestigationRequestV1) -> str | None:
@@ -279,15 +357,19 @@ def _post_json_with_retry(
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(payload).encode("utf-8")
 
+    opener = build_opener(_NoRedirectHandler())
     last_error: str | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         cb_req = Request(url, data=body, headers=headers, method="POST")
         try:
-            with urlopen(cb_req, timeout=timeout_s) as resp:  # noqa: S310
+            # Allow monkeypatching module-level urlopen in unit tests while blocking redirects in runtime.
+            open_fn = opener.open if urlopen is _STDLIB_URLOPEN else urlopen
+            with open_fn(cb_req, timeout=timeout_s) as resp:  # noqa: S310
                 logger.info("Callback delivered url=%s status=%s attempt=%d", url, resp.status, attempt)
                 return True, None
         except HTTPError as exc:
             detail = exc.read(300).decode("utf-8", errors="replace")
+            exc.close()
             last_error = f"HTTP {exc.code}: {detail}"
             if exc.code not in _RETRYABLE_HTTP_STATUSES:
                 logger.warning("Callback permanently rejected url=%s status=%s", url, exc.code)
@@ -384,7 +466,11 @@ def execute_investigation_job(
             payload = to_core_investigation_callback(
                 req, brief, model=used_model, wall_clock_ms=elapsed_ms
             )
-            job_store.mark_callback_pending(job.job_id, payload)
+            job_store.mark_callback_pending(
+                job.job_id,
+                payload,
+                expected_attempts=job.attempts,
+            )
 
         if callback_url:
             delivered = _post_callback(callback_url, payload, sleep_fn=sleep_fn)
@@ -398,10 +484,15 @@ def execute_investigation_job(
                         retryable=True,
                         sleep_fn=sleep_fn,
                     )
-                job_store.mark_failed(job.job_id, err, requeue=False)
+                job_store.mark_failed(
+                    job.job_id,
+                    err,
+                    requeue=False,
+                    expected_attempts=job.attempts,
+                )
                 return
 
-        job_store.mark_completed(job.job_id)
+        job_store.mark_completed(job.job_id, expected_attempts=job.attempts)
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
         logger.exception(
@@ -417,7 +508,12 @@ def execute_investigation_job(
                 retryable=False,
                 sleep_fn=sleep_fn,
             )
-        job_store.mark_failed(job.job_id, err, requeue=False)
+        job_store.mark_failed(
+            job.job_id,
+            err,
+            requeue=False,
+            expected_attempts=job.attempts,
+        )
 
 
 def _execute_and_build(
@@ -520,6 +616,8 @@ def create_app(
     ) -> dict[str, Any] | IncidentBriefV1:
         _verify_dispatch_token(authorization)
         callback_url = _resolve_callback_url(req)
+        if callback_url:
+            callback_url = _validate_callback_url(callback_url)
         inv_id = req.investigation_id or f"inv-{req.incident_id}"
 
         if callback_url and not sync:
@@ -538,10 +636,11 @@ def create_app(
                 )
 
                 def _run_durable() -> None:
-                    claimed = job_store.claim_next("http-worker")
-                    target = claimed if claimed is not None else job
+                    claimed = job_store.claim_by_id(job.job_id, "http-worker")
+                    if claimed is None:
+                        return
                     execute_investigation_job(
-                        target,
+                        claimed,
                         job_store=job_store,
                         snapshot_provider=snapshot_provider,
                         retriever=retriever,
@@ -618,6 +717,8 @@ def create_app(
         active_llm = llm if llm is not None else create_llm_client_from_env()
         harness = SreAgentHarness(_resolve_tool_registry(), llm=active_llm)
         callback_url = (req.event_callback_url or "").strip() or None
+        if callback_url:
+            callback_url = _validate_callback_url(callback_url)
 
         if callback_url and not sync:
             def _emit_cb(ev: HarnessEventV1) -> None:

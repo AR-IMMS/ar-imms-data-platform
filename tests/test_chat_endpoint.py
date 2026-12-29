@@ -45,6 +45,7 @@ def _make_registry() -> ToolRegistry:
 
 def test_chat_sync_and_async_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "chat-tok")
+    monkeypatch.setenv("CORE_CALLBACK_BASE_URL", "http://core:8080")
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
