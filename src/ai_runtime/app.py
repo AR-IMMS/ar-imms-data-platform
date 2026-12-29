@@ -23,9 +23,14 @@ from urllib.request import Request, urlopen
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
-from ai_runtime.llm import BriefSynthesizerLLM, GeminiLLMProvider
+from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
-from contracts.v1 import IncidentBriefV1, InvestigationRequestV1, SnapshotProviderPort
+from contracts.v1 import (
+    IncidentBriefV1,
+    InvestigationRequestV1,
+    LLMClientPort,
+    SnapshotProviderPort,
+)
 from knowledge.retriever import KnowledgeRetriever
 
 logger = logging.getLogger(__name__)
@@ -258,17 +263,12 @@ def _execute_and_build(
     *,
     snapshot_provider: SnapshotProviderPort | None,
     retriever: KnowledgeRetriever | None,
-    llm: BriefSynthesizerLLM | None,
+    llm: LLMClientPort | None,
 ) -> tuple[IncidentBriefV1, str, int]:
     active_retriever = retriever or KnowledgeRetriever(
         qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
     )
-    active_llm = llm
-    llm_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    if active_llm is None:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if api_key:
-            active_llm = GeminiLLMProvider(api_key, model=llm_model)
+    active_llm = llm if llm is not None else create_llm_client_from_env()
 
     t0 = time.monotonic()
     brief = run_investigation(
@@ -279,7 +279,11 @@ def _execute_and_build(
         release_id=os.environ.get("ARIMMS_RELEASE_ID") or None,
     )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    used_model = llm_model if brief.status == "ok" else "arimms-dp-deterministic"
+    used_model = (
+        f"{active_llm.provider_name}/{active_llm.model_name}"
+        if brief.status == "ok" and active_llm is not None
+        else "arimms-dp-deterministic"
+    )
     return brief, used_model, elapsed_ms
 
 
@@ -287,7 +291,7 @@ def create_app(
     *,
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
-    llm: BriefSynthesizerLLM | None = None,
+    llm: LLMClientPort | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""

@@ -17,6 +17,10 @@ from contracts.v1 import (
     HorizonWindowV1,
     InvestigationRequestV1,
     KnowledgeAnswerV1,
+    LLMMessage,
+    LLMResponse,
+    LLMToolSpec,
+    LLMUsage,
 )
 from knowledge.indexer import KnowledgeIndexer
 from knowledge.retriever import KnowledgeRetriever
@@ -30,29 +34,61 @@ _T0_MS = int(datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc).timestamp() *
 
 
 class _StubLLM:
+    provider_name = "stub"
+    model_name = "stub-1"
+
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.calls = 0
 
-    def synthesize(
+    def generate_structured(
         self,
-        req: InvestigationRequestV1,
-        evidence: EvidenceBundleV1,
-        knowledge: KnowledgeAnswerV1,
-    ) -> dict[str, Any]:
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (json_schema, schema_name, temperature, max_tokens)
         self.calls += 1
         if self.fail:
             raise TimeoutError("simulated LLM timeout")
-        top = evidence.rca_hypotheses[0]["root_asset_ref"] if evidence.rca_hypotheses else "unknown"
-        return {
-            "summary": f"Synthesized root cause {top} for {req.incident_id}.",
-            "checklist": knowledge.action_checklist[:2],
-            "worklog_draft": f"Investigated {top}.",
-            "evidence_query_refs": [
-                *(f.evidence.query_ref for f in evidence.findings[:1] if f.evidence),
-                "http://hallucinated.example/fake",
-            ],
-        }
+        import json as _json
+
+        user_msg = next((m.content for m in messages if m.role == "user"), "")
+        raw_json = user_msg.split("VERIFIED_EVIDENCE:\n", 1)[-1]
+        payload = _json.loads(raw_json)
+        top = (
+            payload["rca_hypotheses"][0]["root_asset_ref"]
+            if payload.get("rca_hypotheses")
+            else "unknown"
+        )
+        findings = payload.get("findings") or []
+        first_ref = (findings[0].get("evidence") or {}).get("query_ref") if findings else None
+        refs = [r for r in [first_ref, "http://hallucinated.example/fake"] if r]
+        return LLMResponse(
+            parsed_json={
+                "summary": f"Synthesized root cause {top} for {payload['incident_id']}.",
+                "checklist": (payload.get("rag_checklist") or [])[:2],
+                "worklog_draft": f"Investigated {top}.",
+                "evidence_query_refs": refs,
+            },
+            provider=self.provider_name,
+            model=self.model_name,
+            usage=LLMUsage(prompt_tokens=100, completion_tokens=40, total_tokens=140),
+        )
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (messages, tools, temperature, max_tokens)
+        return LLMResponse(content="", provider=self.provider_name, model=self.model_name)
 
 
 def _in_memory_retriever() -> KnowledgeRetriever:

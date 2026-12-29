@@ -9,7 +9,6 @@ from langgraph.graph import END, START, StateGraph
 
 from ai_runtime.brief_builder import build_incident_brief
 from ai_runtime.investigation_agent import gather_evidence_from_snapshot
-from ai_runtime.llm import BriefSynthesizerLLM
 from ai_runtime.rag_agent import retrieve_guidance
 from contracts.v1 import (
     EvidenceBundleV1,
@@ -18,6 +17,7 @@ from contracts.v1 import (
     IncidentSnapshotV1,
     InvestigationRequestV1,
     KnowledgeAnswerV1,
+    LLMClientPort,
     SnapshotDataV1,
     SnapshotProviderPort,
 )
@@ -63,7 +63,7 @@ def run_investigation(
     *,
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
-    llm: BriefSynthesizerLLM | None = None,
+    llm: LLMClientPort | None = None,
     release_id: str | None = None,
     deadline_seconds: int = DEADLINE_SECONDS,
 ) -> IncidentBriefV1:

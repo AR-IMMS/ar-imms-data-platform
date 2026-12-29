@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ai_runtime.llm import BriefSynthesizerLLM
+from ai_runtime.llm import BRIEF_RESPONSE_JSON_SCHEMA, build_brief_messages
 from contracts.common import EvidenceRef
 from contracts.v1 import (
     EvidenceBundleV1,
@@ -13,6 +13,7 @@ from contracts.v1 import (
     IncidentSnapshotV1,
     InvestigationRequestV1,
     KnowledgeAnswerV1,
+    LLMClientPort,
 )
 
 
@@ -82,7 +83,7 @@ def build_incident_brief(
     knowledge: KnowledgeAnswerV1,
     *,
     snapshot: IncidentSnapshotV1 | None = None,
-    llm: BriefSynthesizerLLM | None = None,
+    llm: LLMClientPort | None = None,
     release_id: str | None = None,
 ) -> IncidentBriefV1:
     """Validate citations/evidence_refs and emit ``ok | degraded | abstain`` brief."""
@@ -126,7 +127,12 @@ def build_incident_brief(
 
     if llm is not None:
         try:
-            synth = llm.synthesize(req, evidence, knowledge)
+            llm_resp = llm.generate_structured(
+                build_brief_messages(req, evidence, knowledge),
+                json_schema=BRIEF_RESPONSE_JSON_SCHEMA,
+                schema_name="incident_brief",
+            )
+            synth = llm_resp.parsed_json or {}
             cand_summary = str(synth.get("summary") or "").strip()
             if cand_summary:
                 summary = cand_summary
@@ -137,12 +143,12 @@ def build_incident_brief(
             cand_worklog = str(synth.get("worklog_draft") or "").strip()
             if cand_worklog:
                 worklog = cand_worklog
-            raw_usage = synth.get("_usage")
-            if isinstance(raw_usage, dict):
-                brief_ext["llm_usage"] = {
-                    "prompt_tokens": _safe_nonneg_int(raw_usage.get("prompt_tokens")),
-                    "completion_tokens": _safe_nonneg_int(raw_usage.get("completion_tokens")),
-                }
+            brief_ext["llm_usage"] = {
+                "prompt_tokens": _safe_nonneg_int(llm_resp.usage.prompt_tokens),
+                "completion_tokens": _safe_nonneg_int(llm_resp.usage.completion_tokens),
+            }
+            brief_ext["llm_provider"] = llm_resp.provider
+            brief_ext["llm_model"] = llm_resp.model
             # Filter any LLM-returned query refs against actually verified refs to block hallucination.
             if isinstance(synth.get("evidence_query_refs"), list) and synth["evidence_query_refs"]:
                 allowed = {r.query_ref for r in verified_refs}
