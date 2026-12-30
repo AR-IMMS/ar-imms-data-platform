@@ -212,3 +212,62 @@ def test_noop_and_env_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
     gem = create_llm_client_from_env()
     assert isinstance(gem, GeminiLLMProvider)
+
+
+def test_gemini_provider_preserves_thought_signature_in_tool_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_bodies: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeResp:
+        _ = timeout
+        captured_bodies.append(json.loads(req.data.decode("utf-8")))
+        if len(captured_bodies) == 1:
+            return _FakeResp({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call_abc123",
+                                "name": "search_knowledge",
+                                "args": {"query": "OOMKilled"},
+                            },
+                            "thoughtSignature": "sig-xyz-987",
+                        }]
+                    },
+                }],
+                "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10, "totalTokenCount": 30},
+            })
+        return _FakeResp({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{"text": "Grounded answer"}]},
+            }],
+            "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 12, "totalTokenCount": 52},
+        })
+
+    monkeypatch.setattr(llm_mod, "urlopen", _fake_urlopen)
+    provider = GeminiLLMProvider(api_key="gem-secret-key", model="gemini-2.5-flash")
+    msgs = [LLMMessage(role="user", content="OOMKilled steps?")]
+    turn1 = provider.generate_with_tools(msgs, tools=[])
+    assert len(turn1.tool_calls) == 1
+    assert turn1.tool_calls[0].call_id == "call_abc123"
+    assert turn1.tool_calls[0].thought_signature == "sig-xyz-987"
+
+    msgs.append(LLMMessage(role="assistant", content="", tool_calls=turn1.tool_calls))
+    msgs.append(
+        LLMMessage(
+            role="tool",
+            name="search_knowledge",
+            tool_call_id="call_abc123",
+            content='{"hits":["rb-container-oom-killed"]}',
+        )
+    )
+    turn2 = provider.generate_with_tools(msgs, tools=[])
+    assert turn2.content == "Grounded answer"
+
+    sent_fc_part = captured_bodies[1]["contents"][1]["parts"][0]
+    assert sent_fc_part["thoughtSignature"] == "sig-xyz-987"
+    assert sent_fc_part["functionCall"]["id"] == "call_abc123"
+    assert sent_fc_part["functionCall"]["name"] == "search_knowledge"

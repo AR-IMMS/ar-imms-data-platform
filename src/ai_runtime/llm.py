@@ -633,7 +633,13 @@ class GeminiLLMProvider:
             if msg.content:
                 parts.append({"text": msg.content})
             for tc in msg.tool_calls:
-                parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+                fc_obj: dict[str, Any] = {"name": tc.name, "args": tc.arguments}
+                if tc.call_id and not tc.call_id.startswith("gemini-call-"):
+                    fc_obj["id"] = tc.call_id
+                fc_part: dict[str, Any] = {"functionCall": fc_obj}
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                parts.append(fc_part)
             if parts:
                 contents.append({"role": role, "parts": parts})
         system_instr = (
@@ -654,11 +660,13 @@ class GeminiLLMProvider:
             if isinstance(part.get("functionCall"), dict):
                 fc = part["functionCall"]
                 args = fc.get("args")
+                raw_sig = part.get("thoughtSignature")
                 tool_calls.append(
                     LLMToolCall(
-                        call_id=f"gemini-call-{len(tool_calls) + 1}",
+                        call_id=str(fc.get("id") or f"gemini-call-{len(tool_calls) + 1}"),
                         name=str(fc.get("name") or ""),
                         arguments=args if isinstance(args, dict) else {},
+                        thought_signature=str(raw_sig) if raw_sig else None,
                     )
                 )
         usage_raw = data.get("usageMetadata") or {}
