@@ -1,0 +1,254 @@
+[
+  {
+    "id": "g-01",
+    "query": "Container OOMKilled exit code 137 memory utilization restart loop runbook",
+    "asset_type": "WORKLOAD",
+    "domain": "container",
+    "expected_doc_ids": ["rb-container-oom-killed", "case:inc-syn-007", "case:inc-syn-008"],
+    "expected_intent": "runbook_guidance",
+    "should_abstain": false
+  },
+  {
+    "id": "g-02",
+    "query": "PostgreSQL too many clients connection pool exhaustion lock wait timeout",
+    "asset_type": "WORKLOAD",
+    "domain": "database",
+    "expected_doc_ids": ["rb-postgres-lock-pool-exhaustion", "case:inc-syn-001", "case:inc-syn-002"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-03",
+    "query": "MongoDB replica set replication lag oplog window secondary falling behind",
+    "asset_type": "DATABASE",
+    "domain": "database",
+    "expected_doc_ids": ["rb-mongodb-replication-lag", "case:inc-syn-003", "case:inc-syn-004"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-04",
+    "query": "Redis maxmemory eviction storm OOM command not allowed evicted_keys",
+    "asset_type": "DATABASE",
+    "domain": "database",
+    "expected_doc_ids": ["rb-redis-eviction-storm", "case:inc-syn-005", "case:inc-syn-006"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-05",
+    "query": "No space left on device ENOSPC free bytes inode exhaustion node_filesystem_files_free",
+    "asset_type": "NODE",
+    "domain": "storage",
+    "expected_doc_ids": ["rb-node-inode-exhaustion", "case:inc-syn-010"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-06",
+    "query": "NVMe timeout read-only file system EROFS node_filesystem_readonly disk_io_await_ms",
+    "asset_type": "STORAGE",
+    "domain": "storage",
+    "expected_doc_ids": ["rb-storage-nvme-iops-readonly", "case:inc-syn-011", "case:inc-syn-012"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-07",
+    "query": "Node filesystem filling up disk usage log rotation",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": ["rb-node-filesystem-filling-up", "case:inc-syn-009"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-08",
+    "query": "Node high CPU load average scheduler throttling runaway process",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": ["rb-node-high-cpu-load", "case:inc-syn-013", "case:inc-syn-014"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-09",
+    "query": "Network packet drop rx_dropped retransmit storm connection reset by peer",
+    "asset_type": "NETWORK",
+    "domain": "network",
+    "expected_doc_ids": ["rb-network-packet-drop-rx-errors", "case:inc-syn-015", "case:inc-syn-016"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-10",
+    "query": "DNS resolution timeout CoreDNS no such host SERVFAIL",
+    "asset_type": "WORKLOAD",
+    "domain": "network",
+    "expected_doc_ids": ["rb-network-dns-resolution-timeout", "case:inc-syn-017", "case:inc-syn-018"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-11",
+    "query": "TLS certificate has expired x509 bad certificate handshake error",
+    "asset_type": "SECURITY",
+    "domain": "security",
+    "expected_doc_ids": ["rb-security-tls-cert-expired", "case:inc-syn-020", "case:inc-syn-021"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-12",
+    "query": "telemetry-agent 401 unauthorized token revoked heartbeat failure",
+    "asset_type": "AGENT",
+    "domain": "security",
+    "expected_doc_ids": ["rb-security-agent-token-revoked", "case:inc-syn-022"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-13",
+    "query": "Bad config rollout regression after deploy crashloop canary wave",
+    "asset_type": "WORKLOAD",
+    "domain": "deployment_change",
+    "expected_doc_ids": ["rb-deployment-bad-config-rollout", "case:inc-syn-023"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-14",
+    "query": "Rack cooling thermal temperature inlet CRAC alarm",
+    "asset_type": "RACK",
+    "domain": null,
+    "expected_doc_ids": ["rb-rack-cooling-thermal", "case:inc-syn-019"],
+    "expected_intent": "metric_health_check",
+    "should_abstain": false
+  },
+  {
+    "id": "g-15",
+    "query": "Stale missing telemetry collector gap heartbeat age",
+    "asset_type": "WORKLOAD",
+    "domain": null,
+    "expected_doc_ids": ["rb-stale-missing-telemetry", "case:inc-syn-024"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-16",
+    "query": "Target heartbeat absent alert down host",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": ["rb-target-heartbeat-absent", "case:inc-syn-025"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-17",
+    "query": "Service latency error spike HTTP 500 504",
+    "asset_type": "WORKLOAD",
+    "domain": null,
+    "expected_doc_ids": ["rb-service-latency-error-spike", "rb-postgres-lock-pool-exhaustion"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-18",
+    "query": "Dependency outage upstream service timeout circuit breaker",
+    "asset_type": "WORKLOAD",
+    "domain": null,
+    "expected_doc_ids": ["rb-dependency-outage"],
+    "expected_intent": "general_qa",
+    "should_abstain": false
+  },
+  {
+    "id": "g-19",
+    "query": "Cách xử lý PostgreSQL deadlock và too many clients",
+    "asset_type": "WORKLOAD",
+    "domain": "database",
+    "expected_doc_ids": ["rb-postgres-lock-pool-exhaustion", "case:inc-syn-001", "case:inc-syn-002"],
+    "expected_intent": "runbook_guidance",
+    "should_abstain": false
+  },
+  {
+    "id": "g-20",
+    "query": "Điều tra tại sao container bị OOMKilled exit 137 restart loop",
+    "asset_type": "WORKLOAD",
+    "domain": "container",
+    "expected_doc_ids": ["rb-container-oom-killed", "case:inc-syn-007", "case:inc-syn-008"],
+    "expected_intent": "incident_investigation",
+    "should_abstain": false
+  },
+  {
+    "id": "g-21",
+    "query": "Kiểm tra node A có sự cố incident alert heartbeat down 30d qua",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": ["rb-target-heartbeat-absent", "rb-node-high-cpu-load", "rb-node-filesystem-filling-up", "rb-stale-missing-telemetry", "case:inc-syn-025", "case:inc-syn-013", "case:inc-syn-009", "case:inc-syn-010"],
+    "expected_intent": "incident_history",
+    "should_abstain": false
+  },
+  {
+    "id": "g-22",
+    "query": "How to fix expired TLS x509 certificate on otlp-ingress",
+    "asset_type": "SECURITY",
+    "domain": "security",
+    "expected_doc_ids": ["rb-security-tls-cert-expired", "case:inc-syn-020"],
+    "expected_intent": "runbook_guidance",
+    "should_abstain": false
+  },
+  {
+    "id": "g-23",
+    "query": "Tại sao Redis evicted_keys tăng và báo OOM maxmemory",
+    "asset_type": "DATABASE",
+    "domain": "database",
+    "expected_doc_ids": ["rb-redis-eviction-storm", "case:inc-syn-005"],
+    "expected_intent": "incident_investigation",
+    "should_abstain": false
+  },
+  {
+    "id": "g-24",
+    "query": "blast radius ảnh hưởng topology DNS CoreDNS timeout SERVFAIL",
+    "asset_type": "WORKLOAD",
+    "domain": "network",
+    "expected_doc_ids": ["rb-network-dns-resolution-timeout", "case:inc-syn-017"],
+    "expected_intent": "topology_impact",
+    "should_abstain": false
+  },
+  {
+    "id": "g-25",
+    "query": "When does HR process employee monthly payroll salary bonus?",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": [],
+    "expected_intent": "general_qa",
+    "should_abstain": true
+  },
+  {
+    "id": "g-26",
+    "query": "What is today lunch menu at the office cafeteria canteen?",
+    "asset_type": "WORKLOAD",
+    "domain": null,
+    "expected_doc_ids": [],
+    "expected_intent": "general_qa",
+    "should_abstain": true
+  },
+  {
+    "id": "g-27",
+    "query": "How to plan Q4 social media marketing advertisement campaign budget?",
+    "asset_type": "WORKLOAD",
+    "domain": null,
+    "expected_doc_ids": [],
+    "expected_intent": "general_qa",
+    "should_abstain": true
+  },
+  {
+    "id": "g-28",
+    "query": "Why does my personal home laptop Wi-Fi disconnect while watching movies?",
+    "asset_type": "NODE",
+    "domain": null,
+    "expected_doc_ids": [],
+    "expected_intent": "general_qa",
+    "should_abstain": true
+  }
+]

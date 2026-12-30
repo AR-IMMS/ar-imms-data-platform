@@ -1,6 +1,17 @@
 """Major v1 contract package for AR-IMMS Data Platform and AI Runtime."""
 
 from contracts.v1.feedback import FeedbackLabel, OperatorFeedbackV1
+from contracts.v1.harness import (
+    ChatHistoryMessageV1,
+    ChatIntent,
+    ChatRequestV1,
+    ChatResponseV1,
+    HarnessEventV1,
+    HarnessStepLogV1,
+    ToolContextV1,
+    ToolPolicyV1,
+    ToolResultV1,
+)
 from contracts.v1.investigation import (
     AnomalyFindingV1,
     EvidenceBundleV1,
@@ -8,8 +19,34 @@ from contracts.v1.investigation import (
     InvestigationRequestV1,
     KnowledgeAnswerV1,
 )
-from contracts.v1.knowledge import IncidentCaseV1, RunbookChunkV1
+from contracts.v1.knowledge import (
+    DriftStorePort,
+    EmbedderConfigV1,
+    IncidentCaseV1,
+    KnowledgeDomain,
+    KnowledgeLinkV1,
+    RunbookChunkV1,
+    SyncStatsV1,
+)
+from contracts.v1.llm import (
+    LLMClientPort,
+    LLMMessage,
+    LLMProviderConfig,
+    LLMResponse,
+    LLMToolCall,
+    LLMToolSpec,
+    LLMUsage,
+)
 from contracts.v1.manifest import GoldenCaseGroundTruthV1, ReleaseManifestV1
+from contracts.v1.orchestration import (
+    InvestigationBudgetV1,
+    InvestigationJobStorePort,
+    InvestigationJobV1,
+    JobStatus,
+    MetricAvailabilityV1,
+    StopDecisionV1,
+    StopReason,
+)
 from contracts.v1.ports import SnapshotDataV1, SnapshotProviderPort
 from contracts.v1.scheduling import (
     AlertSeverity,
@@ -65,7 +102,13 @@ __all__ = [
     "AssetGraphNodeV1",
     "AssetGraphSnapshotV1",
     "CandidateSlotV1",
+    "ChatHistoryMessageV1",
+    "ChatIntent",
+    "ChatRequestV1",
+    "ChatResponseV1",
     "ChecklistDraftItemV1",
+    "DriftStorePort",
+    "EmbedderConfigV1",
     "EvidenceBundleV1",
     "EvidenceRequestV1",
     "FallbackReasonCode",
@@ -75,12 +118,28 @@ __all__ = [
     "GuardrailFindingCode",
     "GuardrailFindingV1",
     "GuardrailSeverity",
+    "HarnessEventV1",
+    "HarnessStepLogV1",
     "HorizonWindowV1",
     "IncidentBriefV1",
     "IncidentCaseV1",
     "IncidentSnapshotV1",
+    "InvestigationBudgetV1",
+    "InvestigationJobStorePort",
+    "InvestigationJobV1",
     "InvestigationRequestV1",
+    "JobStatus",
     "KnowledgeAnswerV1",
+    "KnowledgeDomain",
+    "KnowledgeLinkV1",
+    "LLMClientPort",
+    "LLMMessage",
+    "LLMProviderConfig",
+    "LLMResponse",
+    "LLMToolCall",
+    "LLMToolSpec",
+    "LLMUsage",
+    "MetricAvailabilityV1",
     "OperatorFeedbackV1",
     "PreferredHourWindowV1",
     "ProposalCallbackMode",
@@ -110,6 +169,12 @@ __all__ = [
     "SnapshotNodeKind",
     "SnapshotProviderPort",
     "SnapshotSignalSource",
+    "StopDecisionV1",
+    "StopReason",
+    "SyncStatsV1",
     "SynthesisMode",
+    "ToolContextV1",
+    "ToolPolicyV1",
+    "ToolResultV1",
     "WindowStatusFilter",
 ]

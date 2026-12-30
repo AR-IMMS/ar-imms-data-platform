@@ -1,125 +1,863 @@
-"""LLM synthesizer protocol and Gemini 2.5 Flash REST provider (strictly grounded)."""
+"""Multi-provider ``LLMClientPort`` adapters (OpenAI-compatible, Anthropic, Gemini, Noop).
+
+All API keys are sent strictly via HTTP headers (never query strings) and are
+never embedded in raised exceptions or logs.
+"""
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
-from typing import Any, Protocol
+import time
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from contracts.v1 import EvidenceBundleV1, InvestigationRequestV1, KnowledgeAnswerV1
+from contracts.v1 import (
+    EvidenceBundleV1,
+    InvestigationRequestV1,
+    KnowledgeAnswerV1,
+    LLMClientPort,
+    LLMMessage,
+    LLMProviderConfig,
+    LLMResponse,
+    LLMToolCall,
+    LLMToolSpec,
+    LLMUsage,
+)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
-
-class BriefSynthesizerLLM(Protocol):
-    """Synthesizes a concise brief JSON object from verified engine & RAG outputs."""
-
-    def synthesize(
-        self,
-        req: InvestigationRequestV1,
-        evidence: EvidenceBundleV1,
-        knowledge: KnowledgeAnswerV1,
-    ) -> dict[str, Any]: ...
-
-
-class NoopLLMProvider:
-    """Signals that no LLM is configured so BriefBuilder emits deterministic output."""
-
-    def synthesize(
-        self,
-        req: InvestigationRequestV1,
-        evidence: EvidenceBundleV1,
-        knowledge: KnowledgeAnswerV1,
-    ) -> dict[str, Any]:
-        _ = (req, evidence, knowledge)
-        raise RuntimeError("LLM synthesizer not configured")
+BRIEF_RESPONSE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "checklist", "worklog_draft", "evidence_query_refs"],
+    "properties": {
+        "summary": {"type": "string"},
+        "checklist": {"type": "array", "items": {"type": "string"}},
+        "worklog_draft": {"type": "string"},
+        "evidence_query_refs": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 
-class GeminiLLMProvider:
-    """Calls Gemini ``generateContent`` with strict JSON output and zero secret logging."""
-
-    def __init__(
-        self,
-        api_key: str,
-        *,
-        model: str = "gemini-2.5-flash",
-        timeout_s: float = 25.0,
-    ) -> None:
-        if not api_key or not api_key.strip():
-            raise ValueError("Gemini API key is required")
-        self._api_key = api_key.strip()
-        self.model = model
-        self.timeout_s = timeout_s
-
-    def synthesize(
-        self,
-        req: InvestigationRequestV1,
-        evidence: EvidenceBundleV1,
-        knowledge: KnowledgeAnswerV1,
-    ) -> dict[str, Any]:
-        """Generate grounded summary, checklist, and worklog draft from verified evidence."""
-        prompt = _build_prompt(req, evidence, knowledge)
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self._api_key}"
-        )
-        body = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-            },
-        }).encode("utf-8")
-        http_req = Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlopen(http_req, timeout=self.timeout_s) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode("utf-8"))
-        except HTTPError as exc:
-            # Never embed request URL (contains API key) in raised exception messages.
-            raise RuntimeError(f"Gemini API HTTP {exc.code}") from None
-        except URLError as exc:
-            raise RuntimeError(f"Gemini API network error: {type(exc.reason).__name__}") from None
-
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini API returned zero candidates")
-        parts = candidates[0].get("content", {}).get("parts") or []
-        text = "".join(str(p.get("text", "")) for p in parts).strip()
-        text = _CODE_FENCE_RE.sub("", text).strip()
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            raise RuntimeError("Gemini API returned non-object JSON")
-        return parsed
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(num))
 
 
-def _build_prompt(
+def _make_usage(prompt: Any, completion: Any, total: Any = None) -> LLMUsage:
+    pt = _safe_nonneg_int(prompt)
+    ct = _safe_nonneg_int(completion)
+    tt = _safe_nonneg_int(total) if total is not None else pt + ct
+    return LLMUsage(prompt_tokens=pt, completion_tokens=ct, total_tokens=max(tt, pt + ct))
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = _CODE_FENCE_RE.sub("", raw_text.strip()).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM returned non-object JSON")
+    return parsed
+
+
+def _http_post_json(
+    url: str,
+    body: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    provider: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    req = Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise _ProviderHTTPError(provider, exc.code) from None
+    except URLError as exc:
+        raise RuntimeError(f"{provider} network error: {type(exc.reason).__name__}") from None
+
+
+class _ProviderHTTPError(RuntimeError):
+    def __init__(self, provider: str, status_code: int) -> None:
+        super().__init__(f"{provider} API HTTP {status_code}")
+        self.status_code = status_code
+
+
+def build_brief_messages(
     req: InvestigationRequestV1,
     evidence: EvidenceBundleV1,
     knowledge: KnowledgeAnswerV1,
-) -> str:
+) -> list[LLMMessage]:
+    """Build strictly grounded chat messages for incident brief synthesis."""
     payload = {
         "incident_id": req.incident_id,
         "title": req.title,
         "snapshot_id": evidence.snapshot_id,
         "findings": [f.model_dump(by_alias=True) for f in evidence.findings[:12]],
         "rca_hypotheses": evidence.rca_hypotheses[:3],
-        "missing_data": evidence.missing_data[:10],
+        "missing_data": evidence.missing_data[:12],
         "rag_abstained": knowledge.abstained,
         "rag_citations": knowledge.citations[:5],
         "rag_checklist": knowledge.action_checklist[:6],
     }
-    return (
+    system = (
         "You are a read-only Data Center SRE assistant. "
         "Synthesize ONLY from the provided verified JSON evidence and cited runbooks. "
         "Never invent assets, metrics, PDU/power links, or ungrounded citations. "
-        "Return strict JSON with keys: "
-        '{"summary": str, "checklist": list[str], "worklog_draft": str, "evidence_query_refs": list[str]}.\n\n'
-        f"VERIFIED_EVIDENCE:\n{json.dumps(payload, ensure_ascii=False)}"
+        "For any metric listed in missing_data, explicitly state that telemetry is missing "
+        "and never guess its value. "
+        "Return strict JSON matching the requested schema: "
+        '{"summary": str, "checklist": list[str], "worklog_draft": str, "evidence_query_refs": list[str]}.'
     )
+    return [
+        LLMMessage(role="system", content=system),
+        LLMMessage(
+            role="user",
+            content=f"VERIFIED_EVIDENCE:\n{json.dumps(payload, ensure_ascii=False)}",
+        ),
+    ]
+
+
+class NoopLLMProvider:
+    """Signals that no LLM is configured so callers emit deterministic output."""
+
+    provider_name = "noop"
+    model_name = "none"
+
+    def generate_structured(
+        self,
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (messages, json_schema, schema_name, temperature, max_tokens)
+        raise RuntimeError("LLM provider not configured")
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (messages, tools, temperature, max_tokens)
+        raise RuntimeError("LLM provider not configured")
+
+
+class OpenAICompatibleLLMProvider:
+    """Adapter for OpenAI Chat Completions, vLLM, Ollama, LiteLLM, or internal gateways."""
+
+    provider_name = "openai_compatible"
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str | None = None,
+        temperature: float = 0.1,
+        timeout_s: float = 30.0,
+        max_tokens: int = 2048,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if not base_url or not base_url.strip():
+            raise ValueError("base_url is required for OpenAICompatibleLLMProvider")
+        self.base_url = base_url.rstrip("/")
+        self.model_name = model
+        self._api_key = (api_key or "").strip() or None
+        self.temperature = temperature
+        self.timeout_s = timeout_s
+        self.max_tokens = max_tokens
+        self.extra_headers = dict(extra_headers or {})
+
+    def _headers(self) -> dict[str, str]:
+        headers = dict(self.extra_headers)
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _endpoint(self) -> str:
+        return (
+            self.base_url
+            if self.base_url.endswith("/chat/completions")
+            else f"{self.base_url}/chat/completions"
+        )
+
+    @staticmethod
+    def _encode_messages(messages: list[LLMMessage]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
+            if msg.role == "tool" and msg.tool_call_id:
+                entry["tool_call_id"] = msg.tool_call_id
+            if msg.name:
+                entry["name"] = msg.name
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            out.append(entry)
+        return out
+
+    def _parse_response(self, data: dict[str, Any], latency_ms: int) -> LLMResponse:
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("openai_compatible returned zero choices")
+        msg = choices[0].get("message") or {}
+        raw_content = msg.get("content") or ""
+        if isinstance(raw_content, list):
+            raw_content = "".join(str(p.get("text", "")) for p in raw_content if isinstance(p, dict))
+        tool_calls: list[LLMToolCall] = []
+        for raw_tc in msg.get("tool_calls") or []:
+            fn = raw_tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                args = {}
+            tool_calls.append(
+                LLMToolCall(
+                    call_id=str(raw_tc.get("id") or f"call-{len(tool_calls) + 1}"),
+                    name=str(fn.get("name") or ""),
+                    arguments=args if isinstance(args, dict) else {},
+                )
+            )
+        usage_raw = data.get("usage") or {}
+        finish_raw = str(choices[0].get("finish_reason") or "stop")
+        finish: Any = (
+            "tool_calls"
+            if tool_calls or finish_raw == "tool_calls"
+            else ("length" if finish_raw == "length" else "stop")
+        )
+        return LLMResponse(
+            content=str(raw_content),
+            tool_calls=tool_calls,
+            finish_reason=finish,
+            model=str(data.get("model") or self.model_name),
+            provider=self.provider_name,
+            usage=_make_usage(
+                usage_raw.get("prompt_tokens"),
+                usage_raw.get("completion_tokens"),
+                usage_raw.get("total_tokens"),
+            ),
+            latency_ms=latency_ms,
+        )
+
+    def generate_structured(
+        self,
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        temp = self.temperature if temperature is None else temperature
+        toks = self.max_tokens if max_tokens is None else max_tokens
+        encoded = self._encode_messages(messages)
+        t0 = time.monotonic()
+
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": encoded,
+            "temperature": temp,
+            "max_tokens": toks,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": schema_name, "strict": True, "schema": json_schema},
+            },
+        }
+        try:
+            data = _http_post_json(
+                self._endpoint(),
+                body,
+                headers=self._headers(),
+                provider=self.provider_name,
+                timeout_s=self.timeout_s,
+            )
+        except _ProviderHTTPError as exc:
+            if exc.status_code not in {400, 422}:
+                raise
+            # Fallback for servers (e.g., older Ollama / gateways) lacking json_schema support.
+            body["response_format"] = {"type": "json_object"}
+            data = _http_post_json(
+                self._endpoint(),
+                body,
+                headers=self._headers(),
+                provider=self.provider_name,
+                timeout_s=self.timeout_s,
+            )
+
+        resp = self._parse_response(data, int((time.monotonic() - t0) * 1000))
+        try:
+            resp.parsed_json = _parse_json_object(resp.content)
+            return resp
+        except ValueError:
+            # One lightweight self-repair turn when a local model emits slightly malformed JSON.
+            repair_messages = [
+                *encoded,
+                {"role": "assistant", "content": resp.content},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous reply was not a valid JSON object. "
+                        f"Return ONLY valid JSON matching schema '{schema_name}'."
+                    ),
+                },
+            ]
+            body["messages"] = repair_messages
+            body["response_format"] = {"type": "json_object"}
+            repaired_data = _http_post_json(
+                self._endpoint(),
+                body,
+                headers=self._headers(),
+                provider=self.provider_name,
+                timeout_s=self.timeout_s,
+            )
+            repaired = self._parse_response(repaired_data, int((time.monotonic() - t0) * 1000))
+            repaired.parsed_json = _parse_json_object(repaired.content)
+            repaired.usage = _make_usage(
+                resp.usage.prompt_tokens + repaired.usage.prompt_tokens,
+                resp.usage.completion_tokens + repaired.usage.completion_tokens,
+            )
+            return repaired
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": self._encode_messages(messages),
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+        }
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters_json_schema,
+                    },
+                }
+                for t in tools
+            ]
+            body["tool_choice"] = "auto"
+        t0 = time.monotonic()
+        data = _http_post_json(
+            self._endpoint(),
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        )
+        return self._parse_response(data, int((time.monotonic() - t0) * 1000))
+
+
+class AnthropicLLMProvider:
+    """Adapter for Anthropic Messages API (Claude) with forced tool-use structured output."""
+
+    provider_name = "anthropic"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "claude-3-5-sonnet-latest",
+        base_url: str = "https://api.anthropic.com",
+        temperature: float = 0.1,
+        timeout_s: float = 30.0,
+        max_tokens: int = 2048,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise ValueError("api_key is required for AnthropicLLMProvider")
+        self._api_key = api_key.strip()
+        self.model_name = model
+        self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
+        self.timeout_s = timeout_s
+        self.max_tokens = max_tokens
+        self.extra_headers = dict(extra_headers or {})
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._api_key,
+            "anthropic-version": "2023-06-01",
+            **self.extra_headers,
+        }
+
+    @staticmethod
+    def _encode_messages(messages: list[LLMMessage]) -> tuple[str | None, list[dict[str, Any]]]:
+        system_parts: list[str] = []
+        encoded: list[dict[str, Any]] = []
+        for msg in messages:
+            if msg.role == "system":
+                if msg.content:
+                    system_parts.append(msg.content)
+                continue
+            if msg.role == "tool":
+                encoded.append({
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": msg.tool_call_id or "call-1",
+                            "content": msg.content,
+                        }
+                    ],
+                })
+                continue
+            if msg.role == "assistant" and msg.tool_calls:
+                blocks: list[dict[str, Any]] = []
+                if msg.content:
+                    blocks.append({"type": "text", "text": msg.content})
+                for tc in msg.tool_calls:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.call_id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    })
+                encoded.append({"role": "assistant", "content": blocks})
+                continue
+            encoded.append({"role": msg.role, "content": msg.content})
+        return ("\n\n".join(system_parts) if system_parts else None), encoded
+
+    def _parse_response(self, data: dict[str, Any], latency_ms: int) -> LLMResponse:
+        content_parts: list[str] = []
+        tool_calls: list[LLMToolCall] = []
+        for block in data.get("content") or []:
+            if block.get("type") == "text":
+                content_parts.append(str(block.get("text") or ""))
+            elif block.get("type") == "tool_use":
+                args = block.get("input")
+                tool_calls.append(
+                    LLMToolCall(
+                        call_id=str(block.get("id") or f"call-{len(tool_calls) + 1}"),
+                        name=str(block.get("name") or ""),
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
+        usage_raw = data.get("usage") or {}
+        stop_reason = str(data.get("stop_reason") or "end_turn")
+        finish: Any = (
+            "tool_calls"
+            if tool_calls or stop_reason == "tool_use"
+            else ("length" if stop_reason == "max_tokens" else "stop")
+        )
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish,
+            model=str(data.get("model") or self.model_name),
+            provider=self.provider_name,
+            usage=_make_usage(usage_raw.get("input_tokens"), usage_raw.get("output_tokens")),
+            latency_ms=latency_ms,
+        )
+
+    def generate_structured(
+        self,
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        system_text, encoded = self._encode_messages(messages)
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": encoded,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "temperature": self.temperature if temperature is None else temperature,
+            "tools": [
+                {
+                    "name": schema_name,
+                    "description": f"Emit structured JSON payload for {schema_name}.",
+                    "input_schema": json_schema,
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": schema_name},
+        }
+        if system_text:
+            body["system"] = system_text
+        t0 = time.monotonic()
+        data = _http_post_json(
+            f"{self.base_url}/v1/messages",
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        )
+        resp = self._parse_response(data, int((time.monotonic() - t0) * 1000))
+        matched = next((tc for tc in resp.tool_calls if tc.name == schema_name), None)
+        if matched is not None:
+            resp.parsed_json = matched.arguments
+            resp.finish_reason = "stop"
+        else:
+            resp.parsed_json = _parse_json_object(resp.content)
+        return resp
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        system_text, encoded = self._encode_messages(messages)
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": encoded,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "temperature": self.temperature if temperature is None else temperature,
+        }
+        if system_text:
+            body["system"] = system_text
+        if tools:
+            body["tools"] = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters_json_schema,
+                }
+                for t in tools
+            ]
+        t0 = time.monotonic()
+        data = _http_post_json(
+            f"{self.base_url}/v1/messages",
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        )
+        return self._parse_response(data, int((time.monotonic() - t0) * 1000))
+
+
+class GeminiLLMProvider:
+    """Adapter for Gemini ``generateContent`` using header-based ``x-goog-api-key`` auth."""
+
+    provider_name = "gemini"
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = "gemini-2.5-flash",
+        base_url: str = "https://generativelanguage.googleapis.com",
+        temperature: float = 0.1,
+        timeout_s: float = 25.0,
+        max_tokens: int = 2048,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise ValueError("Gemini API key is required")
+        self._api_key = api_key.strip()
+        self.model_name = model
+        self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
+        self.timeout_s = timeout_s
+        self.max_tokens = max_tokens
+        self.extra_headers = dict(extra_headers or {})
+
+    def _headers(self) -> dict[str, str]:
+        return {"x-goog-api-key": self._api_key, **self.extra_headers}
+
+    def _endpoint(self) -> str:
+        return f"{self.base_url}/v1beta/models/{self.model_name}:generateContent"
+
+    @staticmethod
+    def _encode_messages(messages: list[LLMMessage]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        system_parts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            if msg.role == "system":
+                if msg.content:
+                    system_parts.append(msg.content)
+                continue
+            if msg.role == "tool":
+                try:
+                    payload = json.loads(msg.content)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    payload = {"result": msg.content}
+                contents.append({
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": msg.name or "tool",
+                                "response": payload if isinstance(payload, dict) else {"result": payload},
+                            }
+                        }
+                    ],
+                })
+                continue
+            role = "model" if msg.role == "assistant" else "user"
+            parts: list[dict[str, Any]] = []
+            if msg.content:
+                parts.append({"text": msg.content})
+            for tc in msg.tool_calls:
+                parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+            if parts:
+                contents.append({"role": role, "parts": parts})
+        system_instr = (
+            {"parts": [{"text": "\n\n".join(system_parts)}]} if system_parts else None
+        )
+        return system_instr, contents
+
+    def _parse_response(self, data: dict[str, Any], latency_ms: int) -> LLMResponse:
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("gemini API returned zero candidates")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text_chunks: list[str] = []
+        tool_calls: list[LLMToolCall] = []
+        for part in parts:
+            if "text" in part and part["text"] is not None:
+                text_chunks.append(str(part["text"]))
+            if isinstance(part.get("functionCall"), dict):
+                fc = part["functionCall"]
+                args = fc.get("args")
+                tool_calls.append(
+                    LLMToolCall(
+                        call_id=f"gemini-call-{len(tool_calls) + 1}",
+                        name=str(fc.get("name") or ""),
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
+        usage_raw = data.get("usageMetadata") or {}
+        finish_raw = str(candidates[0].get("finishReason") or "STOP")
+        finish: Any = (
+            "tool_calls"
+            if tool_calls
+            else ("length" if finish_raw == "MAX_TOKENS" else "stop")
+        )
+        return LLMResponse(
+            content="".join(text_chunks),
+            tool_calls=tool_calls,
+            finish_reason=finish,
+            model=self.model_name,
+            provider=self.provider_name,
+            usage=_make_usage(
+                usage_raw.get("promptTokenCount"),
+                usage_raw.get("candidatesTokenCount"),
+                usage_raw.get("totalTokenCount"),
+            ),
+            latency_ms=latency_ms,
+        )
+
+    def generate_structured(
+        self,
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = schema_name
+        system_instr, contents = self._encode_messages(messages)
+        body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.temperature if temperature is None else temperature,
+                "maxOutputTokens": self.max_tokens if max_tokens is None else max_tokens,
+                "responseMimeType": "application/json",
+            },
+        }
+        if system_instr:
+            body["systemInstruction"] = system_instr
+        # Strip JSON Schema keys unsupported by Gemini's OpenAPI subset.
+        gemini_schema = {
+            k: v for k, v in json_schema.items() if k not in {"additionalProperties", "$schema"}
+        }
+        body["generationConfig"]["responseSchema"] = gemini_schema
+        t0 = time.monotonic()
+        data = _http_post_json(
+            self._endpoint(),
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        )
+        resp = self._parse_response(data, int((time.monotonic() - t0) * 1000))
+        resp.parsed_json = _parse_json_object(resp.content)
+        return resp
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        system_instr, contents = self._encode_messages(messages)
+        body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.temperature if temperature is None else temperature,
+                "maxOutputTokens": self.max_tokens if max_tokens is None else max_tokens,
+            },
+        }
+        if system_instr:
+            body["systemInstruction"] = system_instr
+        if tools:
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters_json_schema,
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
+        t0 = time.monotonic()
+        data = _http_post_json(
+            self._endpoint(),
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        )
+        return self._parse_response(data, int((time.monotonic() - t0) * 1000))
+
+
+def create_llm_client(config: LLMProviderConfig) -> LLMClientPort:
+    """Instantiate a concrete ``LLMClientPort`` from ``LLMProviderConfig``."""
+    if config.provider == "noop":
+        return NoopLLMProvider()
+    if config.provider == "openai_compatible":
+        base_url = config.base_url or "https://api.openai.com/v1"
+        return OpenAICompatibleLLMProvider(
+            base_url=base_url,
+            model=config.model,
+            api_key=config.api_key,
+            temperature=config.temperature,
+            timeout_s=config.timeout_s,
+            max_tokens=config.max_tokens,
+            extra_headers=config.extra_headers,
+        )
+    if config.provider == "anthropic":
+        return AnthropicLLMProvider(
+            api_key=config.api_key or "",
+            model=config.model,
+            base_url=config.base_url or "https://api.anthropic.com",
+            temperature=config.temperature,
+            timeout_s=config.timeout_s,
+            max_tokens=config.max_tokens,
+            extra_headers=config.extra_headers,
+        )
+    if config.provider == "gemini":
+        return GeminiLLMProvider(
+            api_key=config.api_key or "",
+            model=config.model,
+            base_url=config.base_url or "https://generativelanguage.googleapis.com",
+            temperature=config.temperature,
+            timeout_s=config.timeout_s,
+            max_tokens=config.max_tokens,
+            extra_headers=config.extra_headers,
+        )
+    raise ValueError(f"Unsupported LLM provider: {config.provider}")
+
+
+def create_llm_client_from_env() -> LLMClientPort | None:
+    """Build an ``LLMClientPort`` from environment variables (or ``None`` if unconfigured)."""
+    raw_provider = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    timeout_s = float(os.environ.get("LLM_TIMEOUT_S", "30") or "30")
+    max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "2048") or "2048")
+
+    if raw_provider == "noop":
+        return NoopLLMProvider()
+
+    if raw_provider == "openai_compatible":
+        base_url = os.environ.get("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1"
+        return create_llm_client(
+            LLMProviderConfig(
+                provider="openai_compatible",
+                base_url=base_url,
+                api_key=os.environ.get("LLM_API_KEY", "").strip() or None,
+                model=os.environ.get("LLM_MODEL", "").strip() or "gpt-4o-mini",
+                timeout_s=timeout_s,
+                max_tokens=max_tokens,
+            )
+        )
+
+    if raw_provider == "anthropic":
+        api_key = os.environ.get("LLM_API_KEY", "").strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if not api_key:
+            return None
+        return create_llm_client(
+            LLMProviderConfig(
+                provider="anthropic",
+                api_key=api_key,
+                base_url=os.environ.get("LLM_BASE_URL", "").strip() or None,
+                model=os.environ.get("LLM_MODEL", "").strip() or "claude-3-5-sonnet-latest",
+                timeout_s=timeout_s,
+                max_tokens=max_tokens,
+            )
+        )
+
+    if raw_provider == "gemini" or (not raw_provider and os.environ.get("GEMINI_API_KEY", "").strip()):
+        api_key = (
+            os.environ.get("LLM_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+        )
+        if not api_key:
+            return None
+        model = (
+            os.environ.get("LLM_MODEL", "").strip()
+            or os.environ.get("GEMINI_MODEL", "").strip()
+            or "gemini-2.5-flash"
+        )
+        return create_llm_client(
+            LLMProviderConfig(
+                provider="gemini",
+                api_key=api_key,
+                base_url=os.environ.get("LLM_BASE_URL", "").strip() or None,
+                model=model,
+                timeout_s=timeout_s,
+                max_tokens=max_tokens,
+            )
+        )
+
+    return None

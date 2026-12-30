@@ -11,7 +11,6 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ai_runtime.llm import BriefSynthesizerLLM
 from ai_runtime.orchestrator import run_investigation
 from arimms_dp.metrics.snapshot_scorer import compute_feature_set_hash
 from contracts.v1 import (
@@ -19,6 +18,7 @@ from contracts.v1 import (
     GoldenCaseGroundTruthV1,
     IncidentSnapshotV1,
     InvestigationRequestV1,
+    LLMClientPort,
     SnapshotDataV1,
 )
 from eval.datasets.adapters.common import GoldenCaseRef
@@ -98,7 +98,7 @@ def evaluate_golden_snapshots(
     cases: list[GoldenCaseRef],
     *,
     retriever: KnowledgeRetriever | None = None,
-    llm: BriefSynthesizerLLM | None = None,
+    llm: LLMClientPort | None = None,
     release_id: str | None = None,
     gate: ReleaseGatePolicy | None = None,
 ) -> dict[str, Any]:

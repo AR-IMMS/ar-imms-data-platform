@@ -17,6 +17,10 @@ from contracts.v1 import (
     HorizonWindowV1,
     InvestigationRequestV1,
     KnowledgeAnswerV1,
+    LLMMessage,
+    LLMResponse,
+    LLMToolSpec,
+    LLMUsage,
 )
 from knowledge.indexer import KnowledgeIndexer
 from knowledge.retriever import KnowledgeRetriever
@@ -30,29 +34,61 @@ _T0_MS = int(datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc).timestamp() *
 
 
 class _StubLLM:
+    provider_name = "stub"
+    model_name = "stub-1"
+
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.calls = 0
 
-    def synthesize(
+    def generate_structured(
         self,
-        req: InvestigationRequestV1,
-        evidence: EvidenceBundleV1,
-        knowledge: KnowledgeAnswerV1,
-    ) -> dict[str, Any]:
+        messages: list[LLMMessage],
+        *,
+        json_schema: dict[str, Any],
+        schema_name: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (json_schema, schema_name, temperature, max_tokens)
         self.calls += 1
         if self.fail:
             raise TimeoutError("simulated LLM timeout")
-        top = evidence.rca_hypotheses[0]["root_asset_ref"] if evidence.rca_hypotheses else "unknown"
-        return {
-            "summary": f"Synthesized root cause {top} for {req.incident_id}.",
-            "checklist": knowledge.action_checklist[:2],
-            "worklog_draft": f"Investigated {top}.",
-            "evidence_query_refs": [
-                *(f.evidence.query_ref for f in evidence.findings[:1] if f.evidence),
-                "http://hallucinated.example/fake",
-            ],
-        }
+        import json as _json
+
+        user_msg = next((m.content for m in messages if m.role == "user"), "")
+        raw_json = user_msg.split("VERIFIED_EVIDENCE:\n", 1)[-1]
+        payload = _json.loads(raw_json)
+        top = (
+            payload["rca_hypotheses"][0]["root_asset_ref"]
+            if payload.get("rca_hypotheses")
+            else "unknown"
+        )
+        findings = payload.get("findings") or []
+        first_ref = (findings[0].get("evidence") or {}).get("query_ref") if findings else None
+        refs = [r for r in [first_ref, "http://hallucinated.example/fake"] if r]
+        return LLMResponse(
+            parsed_json={
+                "summary": f"Synthesized root cause {top} for {payload['incident_id']}.",
+                "checklist": (payload.get("rag_checklist") or [])[:2],
+                "worklog_draft": f"Investigated {top}.",
+                "evidence_query_refs": refs,
+            },
+            provider=self.provider_name,
+            model=self.model_name,
+            usage=LLMUsage(prompt_tokens=100, completion_tokens=40, total_tokens=140),
+        )
+
+    def generate_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        _ = (messages, tools, temperature, max_tokens)
+        return LLMResponse(content="", provider=self.provider_name, model=self.model_name)
 
 
 def _in_memory_retriever() -> KnowledgeRetriever:
@@ -221,3 +257,77 @@ def test_brief_marks_rag_abstained_when_findings_exist_without_runbook() -> None
     assert brief.abstain_reason == "No matching runbook found"
     assert brief.checklist == []
     assert len(brief.timeline) == 1
+
+
+def test_adaptive_stop_policy_early_stop_and_budget_limits() -> None:
+    import time as _time
+    from ai_runtime.orchestrator import evaluate_stop_condition
+    from contracts.v1 import AnomalyFindingV1, IncidentSnapshotV1, InvestigationBudgetV1, SnapshotArtifactURIsV1, SnapshotHorizonsV1, HorizonWindowV1, AssetGraphSnapshotV1
+
+    def _snap(missing: list[str] | None = None) -> IncidentSnapshotV1:
+        w = HorizonWindowV1(start_ms=0, end_ms=60_000, step_s=15)
+        return IncidentSnapshotV1(
+            snapshot_id="snap-test",
+            incident_id="inc-test",
+            triggered_at="2026-12-20T10:00:00Z",
+            t_true_start_ms=0,
+            horizons=SnapshotHorizonsV1(micro=w, meso=w, macro=w),
+            asset_graph=AssetGraphSnapshotV1(graph_version="v1", generated_at="2026-12-20T10:00:00Z"),
+            artifacts=SnapshotArtifactURIsV1(),
+            missing_sources=missing or [],
+            sha256="abc",
+        )
+
+    now = _time.monotonic()
+    budget = InvestigationBudgetV1(
+        max_rounds=4,
+        max_tool_calls=10,
+        max_total_tokens=1000,
+        min_confidence_to_stop=0.75,
+        min_corroborated_signals=2,
+    )
+    ev = EvidenceBundleV1(
+        incident_id="inc-test",
+        findings=[
+            AnomalyFindingV1(asset_ref="asset:a", signal_type="metric", signal_name="cpu", onset_at="2026-12-20T10:00:00Z", score=0.9, deviation="z=5"),
+            AnomalyFindingV1(asset_ref="asset:a", signal_type="log", signal_name="oom", onset_at="2026-12-20T10:00:05Z", score=0.8, deviation="err"),
+        ],
+        rca_hypotheses=[{"root_asset_ref": "asset:a", "confidence": 0.85}],
+    )
+    know = KnowledgeAnswerV1(abstained=True)
+
+    # Sufficient multi-signal evidence -> stops early in round 1.
+    d1 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev, "knowledge": know, "tool_calls_used": 3, "tokens_used": 100},
+        budget,
+        now_ts=now,
+    )
+    assert d1.should_stop is True
+    assert d1.reason == "SUFFICIENT_EVIDENCE"
+
+    # Missing baseline -> does NOT stop early in round 1.
+    d2 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev.model_copy(update={"missing_data": ["macro_baseline_fallback"]}), "knowledge": know, "tool_calls_used": 3, "tokens_used": 100},
+        budget,
+        now_ts=now,
+    )
+    assert d2.should_stop is False
+
+    # Round 2 with no new findings/citations -> stops with NO_NEW_INFORMATION.
+    d3 = evaluate_stop_condition(
+        {"round": 2, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev.model_copy(update={"rca_hypotheses": [{"root_asset_ref": "asset:a", "confidence": 0.4}]}), "knowledge": know, "tool_calls_used": 5, "tokens_used": 100, "prev_findings_count": 2, "prev_citations_count": 0},
+        budget,
+        now_ts=now,
+    )
+    assert d3.should_stop is True
+    assert d3.reason == "NO_NEW_INFORMATION"
+
+    # Budget token cap hit.
+    d4 = evaluate_stop_condition(
+        {"round": 1, "start_ts": now, "deadline_ts": now + 60, "snapshot": _snap(), "evidence": ev, "knowledge": know, "tool_calls_used": 3, "tokens_used": 1200},
+        budget,
+        now_ts=now,
+    )
+    assert d4.should_stop is True
+    assert d4.reason == "BUDGET_MAX_TOKENS"
+

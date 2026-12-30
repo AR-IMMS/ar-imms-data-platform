@@ -8,23 +8,49 @@ background NATS feedback flywheel worker, launch via ``snapshot_builder.server:a
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
+import math
 import os
+import posixpath
+import re
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+_STDLIB_URLOPEN = urlopen
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
-from ai_runtime.llm import BriefSynthesizerLLM, GeminiLLMProvider
+from ai_runtime.harness import (
+    CoreBackendReadOnlyClient,
+    SreAgentHarness,
+    ToolRegistry,
+    build_default_sre_tool_registry,
+)
+from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
 from ai_runtime.scheduling import SchedulingSynthesizerLLM, create_scheduling_router
-from contracts.v1 import IncidentBriefV1, InvestigationRequestV1, SnapshotProviderPort
+from contracts.v1 import (
+    ChatRequestV1,
+    ChatResponseV1,
+    DriftStorePort,
+    HarnessEventV1,
+    IncidentBriefV1,
+    InvestigationJobStorePort,
+    InvestigationJobV1,
+    InvestigationRequestV1,
+    LLMClientPort,
+    SnapshotProviderPort,
+)
+from knowledge.embedder import create_embedder_from_env
+from knowledge.feedback_consumer import render_prometheus_drift_metrics
 from knowledge.retriever import KnowledgeRetriever
 
 logger = logging.getLogger(__name__)
@@ -52,6 +78,79 @@ def _verify_dispatch_token(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid bearer dispatch token")
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        raise HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
+
+
+def _normalized_origin_and_path(url: str) -> tuple[tuple[str, str, int], str] | None:
+    try:
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if raw_port is None:
+        port = 443 if scheme == "https" else 80
+    elif 1 <= raw_port <= 65535:
+        port = raw_port
+    else:
+        return None
+    host = parsed.hostname.lower()
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    path = parsed.path or "/"
+    return (scheme, host, port), path
+
+
+def _validate_callback_url(url: str) -> str:
+    parsed = _normalized_origin_and_path(url)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Invalid callback URL scheme, host, port, or userinfo")
+    origin, path = parsed
+    allowed_base = os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
+    if not allowed_base:
+        allow_dev = os.environ.get("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if allow_dev:
+            return url
+        raise HTTPException(
+            status_code=400,
+            detail="CORE_CALLBACK_BASE_URL is required to validate callback URLs (fail-closed)",
+        )
+    allowed_parsed = _normalized_origin_and_path(allowed_base)
+    if allowed_parsed is None:
+        raise HTTPException(status_code=400, detail="CORE_CALLBACK_BASE_URL is invalid")
+    allowed_origin, allowed_path = allowed_parsed
+    if origin != allowed_origin:
+        raise HTTPException(status_code=400, detail="Callback URL origin not allowed")
+    prefix = allowed_path.rstrip("/")
+    if prefix:
+        norm_path = posixpath.normpath(unquote(path))
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        if not (norm_path == prefix or norm_path.startswith(prefix + "/")):
+            raise HTTPException(status_code=400, detail="Callback URL path prefix not allowed")
+    return url
+
+
 def _resolve_callback_url(req: InvestigationRequestV1) -> str | None:
     if req.callback_url and req.callback_url.strip():
         return req.callback_url.strip()
@@ -59,6 +158,56 @@ def _resolve_callback_url(req: InvestigationRequestV1) -> str | None:
     if base and req.investigation_id:
         return f"{base.rstrip('/')}/api/v1/incidents/{req.incident_id}/investigations"
     return None
+
+
+_DIAGNOSTIC_PHRASE_RE = re.compile(
+    r"\b(?:packet\s+drops?|oom\s+kills?|connection\s+resets?|recent\s+reboots?|"
+    r"restart\s+counts?|lock\s+contention|maintenance\s+windows?)\b",
+    re.IGNORECASE,
+)
+_HIGH_RISK_STEP_RE = re.compile(
+    r"\b(?:reboot|power\s+cycle|power[\s-]?off|poweroff|shut\s*down|failover|"
+    r"drain|evacuate|isolate|kill|terminate|delete|drop|reset|reimage|"
+    r"replace\s+hardware|disconnect|cut\s+power)\b",
+    re.IGNORECASE,
+)
+_MEDIUM_RISK_STEP_RE = re.compile(
+    r"\b(?:restart|reload|roll\s*back|scale|throttle|cordon|quarantine|lock|"
+    r"maintenance|patch|upgrade|modify|update\s+config|clear\s+cache|flush|rotate)\b",
+    re.IGNORECASE,
+)
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(num))
+
+
+def _classify_checklist_step_risk(step_text: str) -> Literal["LOW", "MEDIUM", "HIGH"]:
+    """Conservatively classify remediation step risk from action keywords."""
+    scrubbed = _DIAGNOSTIC_PHRASE_RE.sub(" ", step_text)
+    if _HIGH_RISK_STEP_RE.search(scrubbed):
+        return "HIGH"
+    if _MEDIUM_RISK_STEP_RE.search(scrubbed):
+        return "MEDIUM"
+    return "LOW"
+
+
+def _normalize_observation(value: float | str | None) -> float | str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    text = str(value).strip()
+    return text[:256] if text else None
 
 
 def to_core_investigation_callback(
@@ -84,6 +233,8 @@ def to_core_investigation_callback(
         for h in brief.hypotheses
     ]
 
+    raw_staleness = brief.ext.get("staleness_s")
+    staleness_map = raw_staleness if isinstance(raw_staleness, dict) else {}
     missing_data: list[dict[str, Any]] = []
     for item in brief.missing_data:
         raw = str(item).strip()
@@ -93,12 +244,19 @@ def to_core_investigation_callback(
             asset_ref, signal = raw.rsplit(":", 1)
         else:
             asset_ref, signal = (req.asset_ref or "incident"), raw
+        lag_val = staleness_map.get(raw)
+        is_stale = (
+            isinstance(lag_val, (int, float))
+            and not isinstance(lag_val, bool)
+            and math.isfinite(float(lag_val))
+            and float(lag_val) >= 0.0
+        )
         missing_data.append(
             {
                 "asset_ref": asset_ref[:256] or "incident",
                 "signal": signal[:200] or "unknown",
-                "status": "missing_data",
-                "staleness_s": None,
+                "status": "stale" if is_stale else "missing_data",
+                "staleness_s": max(0.0, float(lag_val)) if is_stale else None,
             }
         )
 
@@ -109,9 +267,9 @@ def to_core_investigation_callback(
     checklist_draft = [
         {
             "step_id": f"step-{idx + 1}",
-            "title": str(step).strip()[:500],
+            "title": (step_title := str(step).strip()[:500]),
             "runbook_ref": first_runbook,
-            "risk": "LOW",
+            "risk": _classify_checklist_step_risk(step_title),
         }
         for idx, step in enumerate(brief.checklist)
         if str(step).strip()
@@ -129,6 +287,8 @@ def to_core_investigation_callback(
             "onset_at": f.onset_at,
             "score": float(f.score),
             "deviation": f.deviation[:500],
+            "observed": _normalize_observation(f.observed),
+            "baseline": _normalize_observation(f.baseline),
         }
         for f in brief.timeline[:50]
     ]
@@ -142,6 +302,11 @@ def to_core_investigation_callback(
         for c in brief.citations[:20]
         if str(c.get("doc_id") or "").strip()
     ]
+    raw_usage = brief.ext.get("llm_usage")
+    llm_usage = raw_usage if isinstance(raw_usage, dict) else {}
+    prompt_tokens = _safe_nonneg_int(llm_usage.get("prompt_tokens"))
+    completion_tokens = _safe_nonneg_int(llm_usage.get("completion_tokens"))
+
     return {
         "investigation_id": req.investigation_id or f"inv-{req.incident_id}",
         "model": model[:200],
@@ -161,39 +326,195 @@ def to_core_investigation_callback(
         "checklist_draft": checklist_draft,
         "cost": {
             "tool_calls": max(1, len(brief.evidence_refs)),
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
             "wall_clock_ms": max(0, int(wall_clock_ms)),
         },
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
 
-def _post_callback(url: str, payload: dict[str, Any]) -> None:
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _resolve_failure_callback_url(callback_url: str | None, investigation_id: str | None) -> str | None:
+    if not callback_url or not investigation_id:
+        return None
+    return f"{callback_url.rstrip('/')}/{investigation_id}/fail"
+
+
+def _post_json_with_retry(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 4,
+    base_delay_s: float = 1.0,
+    timeout_s: float = 15.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str | None]:
     headers = {"Content-Type": "application/json"}
     token = os.environ.get("MONITORING_SRE_AGENT_TOKEN", "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(payload).encode("utf-8")
-    for attempt in (1, 2):
+
+    opener = build_opener(_NoRedirectHandler())
+    last_error: str | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
         cb_req = Request(url, data=body, headers=headers, method="POST")
         try:
-            with urlopen(cb_req, timeout=15.0) as resp:  # noqa: S310
-                logger.info("Callback delivered url=%s status=%s", url, resp.status)
-                return
+            # Allow monkeypatching module-level urlopen in unit tests while blocking redirects in runtime.
+            open_fn = opener.open if urlopen is _STDLIB_URLOPEN else urlopen
+            with open_fn(cb_req, timeout=timeout_s) as resp:  # noqa: S310
+                logger.info("Callback delivered url=%s status=%s attempt=%d", url, resp.status, attempt)
+                return True, None
         except HTTPError as exc:
             detail = exc.read(300).decode("utf-8", errors="replace")
-            if exc.code >= 500 and attempt == 1:
-                logger.warning("Callback transient HTTP %s url=%s; retrying", exc.code, url)
-                continue
-            logger.warning("Callback rejected url=%s status=%s detail=%s", url, exc.code, detail)
-            return
-        except URLError as exc:
-            if attempt == 1:
-                logger.warning("Callback network error url=%s (%s); retrying", url, exc.reason)
-                continue
-            logger.warning("Callback failed url=%s reason=%s", url, exc.reason)
-            return
+            exc.close()
+            last_error = f"HTTP {exc.code}: {detail}"
+            if exc.code not in _RETRYABLE_HTTP_STATUSES:
+                logger.warning("Callback permanently rejected url=%s status=%s", url, exc.code)
+                return False, last_error
+            logger.warning(
+                "Callback transient HTTP error url=%s status=%s attempt=%d/%d",
+                url,
+                exc.code,
+                attempt,
+                max_attempts,
+            )
+        except (URLError, TimeoutError, OSError) as exc:
+            last_error = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
+            logger.warning(
+                "Callback network error url=%s attempt=%d/%d error=%s",
+                url,
+                attempt,
+                max_attempts,
+                last_error,
+            )
+        if attempt < max_attempts:
+            sleep_fn(base_delay_s * (2 ** (attempt - 1)))
+    return False, last_error
+
+
+def _post_callback(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    max_attempts: int = 4,
+    base_delay_s: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    ok, _ = _post_json_with_retry(
+        url,
+        payload,
+        max_attempts=max_attempts,
+        base_delay_s=base_delay_s,
+        sleep_fn=sleep_fn,
+    )
+    return ok
+
+
+def _post_failure_callback(
+    url: str,
+    *,
+    failure_code: str,
+    message: str,
+    retryable: bool = False,
+    max_attempts: int = 3,
+    base_delay_s: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    payload = {
+        "failure_code": failure_code[:128],
+        "message": message[:1000],
+        "retryable": retryable,
+        "failed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    ok, _ = _post_json_with_retry(
+        url,
+        payload,
+        max_attempts=max_attempts,
+        base_delay_s=base_delay_s,
+        sleep_fn=sleep_fn,
+    )
+    return ok
+
+
+def execute_investigation_job(
+    job: InvestigationJobV1,
+    *,
+    job_store: InvestigationJobStorePort,
+    snapshot_provider: SnapshotProviderPort | None,
+    retriever: KnowledgeRetriever | None,
+    llm: LLMClientPort | None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run a claimed durable job, retrying callback delivery and reporting failures early."""
+    req = InvestigationRequestV1.model_validate(job.request_payload)
+    callback_url = job.callback_url
+    fail_url = _resolve_failure_callback_url(callback_url, req.investigation_id)
+
+    try:
+        if job.status == "CALLBACK_PENDING" and job.callback_payload is not None:
+            payload = job.callback_payload
+        else:
+            brief, used_model, elapsed_ms = _execute_and_build(
+                req,
+                snapshot_provider=snapshot_provider,
+                retriever=retriever,
+                llm=llm,
+            )
+            payload = to_core_investigation_callback(
+                req, brief, model=used_model, wall_clock_ms=elapsed_ms
+            )
+            job_store.mark_callback_pending(
+                job.job_id,
+                payload,
+                expected_attempts=job.attempts,
+            )
+
+        if callback_url:
+            delivered = _post_callback(callback_url, payload, sleep_fn=sleep_fn)
+            if not delivered:
+                err = "Callback delivery exhausted retries"
+                if fail_url:
+                    _post_failure_callback(
+                        fail_url,
+                        failure_code="CALLBACK_DELIVERY_FAILED",
+                        message=err,
+                        retryable=True,
+                        sleep_fn=sleep_fn,
+                    )
+                job_store.mark_failed(
+                    job.job_id,
+                    err,
+                    requeue=False,
+                    expected_attempts=job.attempts,
+                )
+                return
+
+        job_store.mark_completed(job.job_id, expected_attempts=job.attempts)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        logger.exception(
+            "Background investigation failed incident=%s investigation=%s",
+            req.incident_id,
+            req.investigation_id,
+        )
+        if fail_url:
+            _post_failure_callback(
+                fail_url,
+                failure_code="AGENT_EXECUTION_ERROR",
+                message=err,
+                retryable=False,
+                sleep_fn=sleep_fn,
+            )
+        job_store.mark_failed(
+            job.job_id,
+            err,
+            requeue=False,
+            expected_attempts=job.attempts,
+        )
 
 
 def _execute_and_build(
@@ -201,17 +522,12 @@ def _execute_and_build(
     *,
     snapshot_provider: SnapshotProviderPort | None,
     retriever: KnowledgeRetriever | None,
-    llm: BriefSynthesizerLLM | None,
+    llm: LLMClientPort | None,
 ) -> tuple[IncidentBriefV1, str, int]:
     active_retriever = retriever or KnowledgeRetriever(
         qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
     )
-    active_llm = llm
-    llm_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    if active_llm is None:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if api_key:
-            active_llm = GeminiLLMProvider(api_key, model=llm_model)
+    active_llm = llm if llm is not None else create_llm_client_from_env()
 
     t0 = time.monotonic()
     brief = run_investigation(
@@ -222,7 +538,11 @@ def _execute_and_build(
         release_id=os.environ.get("ARIMMS_RELEASE_ID") or None,
     )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    used_model = llm_model if brief.status == "ok" else "arimms-dp-deterministic"
+    used_model = (
+        f"{active_llm.provider_name}/{active_llm.model_name}"
+        if brief.status == "ok" and active_llm is not None
+        else "arimms-dp-deterministic"
+    )
     return brief, used_model, elapsed_ms
 
 
@@ -230,8 +550,12 @@ def create_app(
     *,
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
-    llm: BriefSynthesizerLLM | None = None,
+    llm: LLMClientPort | None = None,
     scheduling_llm: SchedulingSynthesizerLLM | None = None,
+    job_store: InvestigationJobStorePort | None = None,
+    tool_registry: ToolRegistry | None = None,
+    drift_store: DriftStorePort | None = None,
+    core_client: CoreBackendReadOnlyClient | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
@@ -240,9 +564,52 @@ def create_app(
         create_scheduling_router(retriever=retriever, llm=scheduling_llm)
     )
 
+    def _resolve_retriever() -> KnowledgeRetriever:
+        return retriever or KnowledgeRetriever(
+            qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+            embedder=create_embedder_from_env(),
+        )
+
+    def _resolve_tool_registry() -> ToolRegistry:
+        if tool_registry is not None:
+            return tool_registry
+        active_core = core_client
+        if active_core is None:
+            base = (
+                os.environ.get("CORE_BACKEND_URL", "").strip()
+                or os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
+            )
+            if base:
+                active_core = CoreBackendReadOnlyClient(base)
+        return build_default_sre_tool_registry(
+            core_client=active_core,
+            retriever=_resolve_retriever(),
+        )
+
     @service.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "ai-runtime"}
+
+    @service.get("/metrics")
+    def metrics() -> Response:
+        snapshot = drift_store.snapshot() if drift_store is not None else {}
+        return Response(
+            content=render_prometheus_drift_metrics(snapshot),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @service.get("/v1/investigations/{investigation_id}/status")
+    def get_investigation_status(
+        investigation_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _verify_dispatch_token(authorization)
+        if job_store is None:
+            raise HTTPException(status_code=404, detail="Job store not configured")
+        job = job_store.get(investigation_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Investigation job not found")
+        return job.model_dump()
 
     @service.post("/v1/investigations")
     def investigate(
@@ -254,28 +621,75 @@ def create_app(
     ) -> dict[str, Any] | IncidentBriefV1:
         _verify_dispatch_token(authorization)
         callback_url = _resolve_callback_url(req)
+        if callback_url:
+            callback_url = _validate_callback_url(callback_url)
+        inv_id = req.investigation_id or f"inv-{req.incident_id}"
 
         if callback_url and not sync:
-            def _run_bg() -> None:
-                try:
-                    brief, used_model, elapsed_ms = _execute_and_build(
-                        req,
+            if job_store is not None:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                job = job_store.enqueue(
+                    InvestigationJobV1(
+                        job_id=inv_id,
+                        incident_id=req.incident_id,
+                        status="QUEUED",
+                        request_payload=req.model_dump(),
+                        callback_url=callback_url,
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+
+                def _run_durable() -> None:
+                    claimed = job_store.claim_by_id(job.job_id, "http-worker")
+                    if claimed is None:
+                        return
+                    execute_investigation_job(
+                        claimed,
+                        job_store=job_store,
                         snapshot_provider=snapshot_provider,
                         retriever=retriever,
                         llm=llm,
                     )
-                    payload = to_core_investigation_callback(
-                        req, brief, model=used_model, wall_clock_ms=elapsed_ms
-                    )
-                    _post_callback(callback_url, payload)
-                except Exception:
-                    logger.exception(
-                        "Background investigation failed incident=%s investigation=%s",
-                        req.incident_id,
-                        req.investigation_id,
-                    )
 
-            background_tasks.add_task(_run_bg)
+                background_tasks.add_task(_run_durable)
+            else:
+                def _run_bg() -> None:
+                    fail_url = _resolve_failure_callback_url(callback_url, req.investigation_id)
+                    try:
+                        brief, used_model, elapsed_ms = _execute_and_build(
+                            req,
+                            snapshot_provider=snapshot_provider,
+                            retriever=retriever,
+                            llm=llm,
+                        )
+                        payload = to_core_investigation_callback(
+                            req, brief, model=used_model, wall_clock_ms=elapsed_ms
+                        )
+                        delivered = _post_callback(callback_url, payload)
+                        if not delivered and fail_url:
+                            _post_failure_callback(
+                                fail_url,
+                                failure_code="CALLBACK_DELIVERY_FAILED",
+                                message="Callback delivery exhausted retries",
+                                retryable=True,
+                            )
+                    except Exception as exc:
+                        logger.exception(
+                            "Background investigation failed incident=%s investigation=%s",
+                            req.incident_id,
+                            req.investigation_id,
+                        )
+                        if fail_url:
+                            _post_failure_callback(
+                                fail_url,
+                                failure_code="AGENT_EXECUTION_ERROR",
+                                message=f"{type(exc).__name__}: {exc}",
+                                retryable=False,
+                            )
+
+                background_tasks.add_task(_run_bg)
+
             response.status_code = 202
             return {
                 "accepted": True,
@@ -295,6 +709,73 @@ def create_app(
             )
             _post_callback(callback_url, payload)
         return brief
+
+    @service.post("/v1/chat")
+    def chat(
+        req: ChatRequestV1,
+        background_tasks: BackgroundTasks,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        sync: bool = Query(default=False),
+    ) -> dict[str, Any] | ChatResponseV1:
+        _verify_dispatch_token(authorization)
+        active_llm = llm if llm is not None else create_llm_client_from_env()
+        harness = SreAgentHarness(_resolve_tool_registry(), llm=active_llm)
+        callback_url = (req.event_callback_url or "").strip() or None
+        if callback_url:
+            callback_url = _validate_callback_url(callback_url)
+
+        if callback_url and not sync:
+            def _emit_cb(ev: HarnessEventV1) -> None:
+                _post_json_with_retry(
+                    callback_url,
+                    {
+                        "event": ev.event,
+                        "summary": ev.summary,
+                        "payload": ev.payload,
+                        "timestamp": ev.timestamp,
+                    },
+                    max_attempts=2,
+                    base_delay_s=0.3,
+                )
+
+            def _run_chat_bg() -> None:
+                try:
+                    chat_resp = harness.run_chat(req, on_event=_emit_cb)
+                    _post_json_with_retry(
+                        callback_url,
+                        {
+                            "event": "answer.final",
+                            "summary": "Hoàn tất trả lời.",
+                            "payload": chat_resp.model_dump(),
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        max_attempts=4,
+                        base_delay_s=1.0,
+                    )
+                except Exception as exc:
+                    logger.exception("Background chat failed run_id=%s", req.run_id)
+                    _post_json_with_retry(
+                        callback_url,
+                        {
+                            "event": "run.failed",
+                            "summary": f"Lỗi xử lý yêu cầu: {type(exc).__name__}",
+                            "payload": {"error": f"{type(exc).__name__}: {exc}"},
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        max_attempts=3,
+                        base_delay_s=0.5,
+                    )
+
+            background_tasks.add_task(_run_chat_bg)
+            response.status_code = 202
+            return {
+                "accepted": True,
+                "run_id": req.run_id,
+                "session_id": req.session_id,
+            }
+
+        return harness.run_chat(req)
 
     return service
 

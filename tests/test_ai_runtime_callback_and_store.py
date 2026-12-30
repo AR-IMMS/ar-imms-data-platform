@@ -200,3 +200,174 @@ def test_snapshot_provider_selects_r2_store_or_local_fs(monkeypatch, tmp_path):
     s3_provider = default_snapshot_provider_from_env()
     assert isinstance(s3_provider.builder.store, R2Store)
     assert s3_provider.builder.store.cfg.bucket == "ar-imms-snapshots"
+
+
+def test_callback_preserves_observed_baseline_usage_staleness_and_step_risk():
+    from ai_runtime.app import _classify_checklist_step_risk
+    from ai_runtime.brief_builder import build_incident_brief
+    from contracts.v1 import AnomalyFindingV1, EvidenceBundleV1, KnowledgeAnswerV1
+
+    assert _classify_checklist_step_risk("Inspect top processes and CPU saturation") == "LOW"
+    assert _classify_checklist_step_risk("Restart nginx service and verify health") == "MEDIUM"
+    assert _classify_checklist_step_risk("Rollback config revision to v3") == "MEDIUM"
+    assert _classify_checklist_step_risk("Drain node and reboot host") == "HIGH"
+    assert _classify_checklist_step_risk("Power cycle PDU outlet A2") == "HIGH"
+
+    class _UsageLLM:
+        provider_name = "gemini"
+        model_name = "gemini-2.5-flash"
+
+        def generate_structured(self, messages, *, json_schema, schema_name, temperature=None, max_tokens=None):
+            from contracts.v1 import LLMResponse, LLMUsage
+
+            _ = (messages, json_schema, schema_name, temperature, max_tokens)
+            return LLMResponse(
+                parsed_json={
+                    "summary": "High CPU on srv-01.",
+                    "checklist": [
+                        "Inspect top CPU consumers",
+                        "Restart runaway worker service",
+                        "Drain and reboot srv-01 if hung",
+                    ],
+                    "worklog_draft": "Investigated CPU spike.",
+                },
+                model=self.model_name,
+                provider=self.provider_name,
+                usage=LLMUsage(prompt_tokens=312, completion_tokens=88, total_tokens=400),
+            )
+
+        def generate_with_tools(self, messages, *, tools, temperature=None, max_tokens=None):
+            raise NotImplementedError
+
+    req = InvestigationRequestV1(
+        incident_id="inc-meta-1",
+        investigation_id="inv-meta-1",
+        asset_ref="asset:srv-01",
+    )
+    bundle = EvidenceBundleV1(
+        incident_id="inc-meta-1",
+        snapshot_id="snap-meta-1",
+        findings=[
+            AnomalyFindingV1(
+                asset_ref="asset:srv-01",
+                signal_type="metric",
+                signal_name="cpu.util",
+                onset_at="2026-12-20T10:01:00Z",
+                score=0.92,
+                causal_z=6.2,
+                deviation="z=6.20",
+                observed=94.5,
+                baseline=31.2,
+            )
+        ],
+        missing_data=["asset:srv-01:metrics", "asset:srv-02:traces"],
+        ext={"staleness_s": {"asset:srv-01:metrics": 3000.0}},
+    )
+    knowledge = KnowledgeAnswerV1(abstained=False, action_checklist=["Inspect logs"])
+
+    brief = build_incident_brief(req, bundle, knowledge, llm=_UsageLLM())
+    cb = to_core_investigation_callback(req, brief, model="gemini-2.5-flash", wall_clock_ms=510)
+
+    assert cb["timeline"][0]["observed"] == 94.5
+    assert cb["timeline"][0]["baseline"] == 31.2
+    assert cb["cost"]["prompt_tokens"] == 312
+    assert cb["cost"]["completion_tokens"] == 88
+    assert cb["cost"]["wall_clock_ms"] == 510
+    assert cb["missing_data"] == [
+        {
+            "asset_ref": "asset:srv-01",
+            "signal": "metrics",
+            "status": "stale",
+            "staleness_s": 3000.0,
+        },
+        {
+            "asset_ref": "asset:srv-02",
+            "signal": "traces",
+            "status": "missing_data",
+            "staleness_s": None,
+        },
+    ]
+    assert [step["risk"] for step in cb["checklist_draft"]] == ["LOW", "MEDIUM", "HIGH"]
+
+
+def test_callback_handles_edge_cases_for_tokens_staleness_and_risk_keywords():
+    from ai_runtime.app import _classify_checklist_step_risk
+    from ai_runtime.brief_builder import build_incident_brief
+    from contracts.v1 import EvidenceBundleV1, KnowledgeAnswerV1
+
+    # Diagnostic nouns should remain LOW; action variants should classify accurately.
+    assert _classify_checklist_step_risk("Check packet drop and restart count") == "LOW"
+    assert _classify_checklist_step_risk("Review recent reboot and OOM kill logs") == "LOW"
+    assert _classify_checklist_step_risk("Check lock contention in maintenance window") == "LOW"
+    assert _classify_checklist_step_risk("Roll back deployment to previous revision") == "MEDIUM"
+    assert _classify_checklist_step_risk("Shut down and power-off faulty node") == "HIGH"
+
+    class _PartialMalformedUsageLLM:
+        provider_name = "gemini"
+        model_name = "gemini-2.5-flash"
+
+        def generate_structured(self, messages, *, json_schema, schema_name, temperature=None, max_tokens=None):
+            from contracts.v1 import LLMResponse, LLMUsage
+
+            _ = (messages, json_schema, schema_name, temperature, max_tokens)
+            return LLMResponse(
+                parsed_json={
+                    "summary": "Summary ok.",
+                    "checklist": ["Inspect logs"],
+                    "worklog_draft": "Worklog ok.",
+                },
+                model=self.model_name,
+                provider=self.provider_name,
+                usage=LLMUsage(prompt_tokens=250, completion_tokens=0, total_tokens=250),
+            )
+
+        def generate_with_tools(self, messages, *, tools, temperature=None, max_tokens=None):
+            raise NotImplementedError
+
+    req = InvestigationRequestV1(
+        incident_id="inc-edge-1",
+        investigation_id="inv-edge-1",
+        asset_ref="asset:srv-01",
+    )
+    bundle = EvidenceBundleV1(
+        incident_id="inc-edge-1",
+        snapshot_id="snap-edge-1",
+        missing_data=["asset:srv-01:metrics"],
+        ext={"staleness_s": {"asset:srv-01:metrics": -5.0}},
+    )
+    brief = build_incident_brief(
+        req,
+        bundle,
+        KnowledgeAnswerV1(abstained=False, action_checklist=["Inspect logs"]),
+        llm=_PartialMalformedUsageLLM(),
+    )
+    # Inject malformed completion_tokens into brief.ext to test callback sanitization directly.
+    brief_inf = brief.model_copy(
+        update={
+            "ext": {
+                **brief.ext,
+                "llm_usage": {"prompt_tokens": 250, "completion_tokens": float("inf")},
+            }
+        }
+    )
+    cb = to_core_investigation_callback(req, brief_inf, model="gemini-2.5-flash", wall_clock_ms=100)
+
+    # Malformed completion_tokens must not wipe out prompt_tokens.
+    assert cb["cost"]["prompt_tokens"] == 250
+    assert cb["cost"]["completion_tokens"] == 0
+    # Negative lag must not be reported as stale.
+    assert cb["missing_data"] == [
+        {
+            "asset_ref": "asset:srv-01",
+            "signal": "metrics",
+            "status": "missing_data",
+            "staleness_s": None,
+        }
+    ]
+    # Boolean usage counts must safely coerce to 0 instead of 1.
+    brief_bool = brief.model_copy(
+        update={"ext": {"llm_usage": {"prompt_tokens": True, "completion_tokens": False}}}
+    )
+    cb_bool = to_core_investigation_callback(req, brief_bool, model="gemini-2.5-flash", wall_clock_ms=50)
+    assert cb_bool["cost"]["prompt_tokens"] == 0
+    assert cb_bool["cost"]["completion_tokens"] == 0

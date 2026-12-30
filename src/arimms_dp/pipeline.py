@@ -36,6 +36,42 @@ def _iso_to_ms(raw: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
+def _latest_ts_by_asset(
+    rows: list[dict[str, Any]],
+    ts_keys: tuple[str, ...],
+) -> dict[str, int]:
+    """Return the maximum numeric timestamp (ms) observed per asset_ref."""
+    latest: dict[str, int] = {}
+    for row in rows:
+        asset_ref = str(row.get("asset_ref") or "").strip()
+        if not asset_ref:
+            continue
+        ts_val: int | None = None
+        for key in ts_keys:
+            raw = row.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                parsed = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(parsed) and parsed >= 0.0:
+                ts_val = int(parsed)
+                break
+        if ts_val is not None:
+            prev = latest.get(asset_ref)
+            if prev is None or ts_val > prev:
+                latest[asset_ref] = ts_val
+    return latest
+
+
+def _compute_lag_s(latest_ms: int | None, horizon_end_ms: int) -> float | None:
+    """Compute horizon-relative staleness lag in seconds without wall-clock skew."""
+    if latest_ms is None:
+        return None
+    return max(0.0, (horizon_end_ms - latest_ms) / 1000.0)
+
+
 def run_arimms_dp(
     snapshot: IncidentSnapshotV1,
     *,
@@ -54,24 +90,28 @@ def run_arimms_dp(
     missing_data = list(snapshot.missing_sources)
     not_applicable: list[str] = []
 
-    # Block 1: Asset-aware freshness routing.
-    metrics_assets = {str(r.get("asset_ref")) for r in metrics_meso}
-    logs_assets = {str(r.get("asset_ref")) for r in logs_micro}
-    traces_assets = {str(r.get("asset_ref")) for r in traces_micro}
+    # Block 1: Asset-aware freshness routing (horizon-relative for online/offline parity).
+    metrics_latest = _latest_ts_by_asset(metrics_meso, ("ts_ms", "timestamp_ms"))
+    logs_latest = _latest_ts_by_asset(logs_micro, ("ts_ms", "timestamp_ms"))
+    traces_latest = _latest_ts_by_asset(traces_micro, ("start_ts_ms", "ts_ms", "end_ts_ms"))
+    staleness_s: dict[str, float] = {}
 
     for node in snapshot.asset_graph.nodes:
         profile = infer_signal_profile(node)
         freshness = assess_freshness(
             profile,
-            metrics_lag_s=0.0 if node.ref in metrics_assets else None,
-            logs_lag_s=0.0 if node.ref in logs_assets else None,
-            traces_lag_s=0.0 if node.ref in traces_assets else None,
+            metrics_lag_s=_compute_lag_s(metrics_latest.get(node.ref), snapshot.horizons.meso.end_ms),
+            logs_lag_s=_compute_lag_s(logs_latest.get(node.ref), snapshot.horizons.micro.end_ms),
+            traces_lag_s=_compute_lag_s(traces_latest.get(node.ref), snapshot.horizons.micro.end_ms),
         )
         for mod, state in freshness.items():
+            key = f"{node.ref}:{mod}"
             if state.status == "not_applicable":
-                not_applicable.append(f"{node.ref}:{mod}")
+                not_applicable.append(key)
             elif state.status == "missing_data":
-                missing_data.append(f"{node.ref}:{mod}")
+                missing_data.append(key)
+                if state.lag_seconds is not None:
+                    staleness_s[key] = round(state.lag_seconds, 2)
 
     # Block 2: Metrics vs T-24h macro baseline.
     metric_findings, metric_notes = score_snapshot_metrics(
@@ -154,6 +194,10 @@ def run_arimms_dp(
                 }
             )
 
+    ext: dict[str, Any] = {"feature_set_hash": compute_feature_set_hash()}
+    if staleness_s:
+        ext["staleness_s"] = staleness_s
+
     return EvidenceBundleV1(
         incident_id=snapshot.incident_id,
         snapshot_id=snapshot.snapshot_id,
@@ -161,5 +205,5 @@ def run_arimms_dp(
         rca_hypotheses=hypotheses,
         missing_data=sorted(set(missing_data)),
         not_applicable=sorted(set(not_applicable)),
-        ext={"feature_set_hash": compute_feature_set_hash()},
+        ext=ext,
     )
