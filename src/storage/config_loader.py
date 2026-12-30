@@ -112,6 +112,10 @@ def load_bundle(definitions_dir: Path | str, schemas_dir: Path | str) -> Bundle:
             if not isinstance(doc, dict) or "kind" not in doc:
                 raise ValueError(f"{f} doc[{idx}]: missing required 'kind'")
             kind = doc["kind"]
+            if kind == "PromQLCatalog":
+                # Runtime Prometheus query catalog lives under definitions/metrics/
+                # and is validated by snapshot_builder.clients.prometheus.
+                continue
             if kind not in validators:
                 raise ValueError(f"{f} doc[{idx}]: unsupported kind {kind!r}")
             validators[kind].validate(doc)

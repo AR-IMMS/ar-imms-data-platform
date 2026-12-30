@@ -1,0 +1,427 @@
+[
+  {
+    "incident_id": "inc-syn-001",
+    "asset_type": "WORKLOAD",
+    "service": "postgres",
+    "domain": "database",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "API latency spiked to 9s with too many clients already and pg_stat_activity saturated at max_connections",
+    "confirmed_root_cause": "Unbounded migration transaction held ACCESS EXCLUSIVE lock blocking PgBouncer pool",
+    "effective_steps": [
+      "Identify blocking PID in pg_stat_activity and verify with owning team",
+      "Cancel stuck migration transaction and drain queued batch writers",
+      "Set idle_in_transaction_session_timeout to 60s"
+    ],
+    "resolution_time_minutes": 24,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-002",
+    "asset_type": "WORKLOAD",
+    "service": "postgres",
+    "domain": "database",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "PostgreSQL deadlock detected errors repeating across order checkout workers during flash sale",
+    "confirmed_root_cause": "Two workers updated inventory rows in opposite lock ordering inside long transactions",
+    "effective_steps": [
+      "Collect deadlock graph from PostgreSQL logs",
+      "Roll back conflicting worker release and enforce canonical lock order",
+      "Confirm pg_locks wait count returns to baseline"
+    ],
+    "resolution_time_minutes": 38,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-003",
+    "asset_type": "DATABASE",
+    "service": "mongodb",
+    "domain": "database",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "MongoDB replica set secondary replication lag climbed past 180 seconds with elevated disk_io_await_ms",
+    "confirmed_root_cause": "Unindexed TTL cleanup backfill saturated secondary WiredTiger write queue",
+    "effective_steps": [
+      "Throttle bulk import backfill jobs on primary",
+      "Verify secondary disk I/O await trends below 10ms",
+      "Create supporting index during maintenance window"
+    ],
+    "resolution_time_minutes": 45,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-004",
+    "asset_type": "DATABASE",
+    "service": "mongodb",
+    "domain": "database",
+    "rack_zone": "zone-c",
+    "env": "prod",
+    "symptoms_summary": "MongoDB oplog window shrank below 4 hours and secondary fell off replica set after bulk migration",
+    "confirmed_root_cause": "Heavy unthrottled bulk writes exceeded configured oplog retention capacity",
+    "effective_steps": [
+      "Pause bulk migration writes immediately",
+      "Verify replication lag and oplog window exceed 24 hours",
+      "Expand oplog size on replica members during approved window"
+    ],
+    "resolution_time_minutes": 62,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-005",
+    "asset_type": "DATABASE",
+    "service": "redis",
+    "domain": "database",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Redis evicted_keys spiked and OOM command not allowed errors triggered downstream database load surge",
+    "confirmed_root_cause": "Release deployed session cache keys without TTL causing maxmemory saturation",
+    "effective_steps": [
+      "Roll back release writing non-expiring cache keys",
+      "Inspect keyspace TTL distribution without running KEYS *",
+      "Verify redis_evicted_keys_total stops increasing and hit ratio recovers"
+    ],
+    "resolution_time_minutes": 19,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-006",
+    "asset_type": "WORKLOAD",
+    "service": "redis",
+    "domain": "database",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "Redis memory fragmentation ratio exceeded 2.8 with client output buffer spikes during RDB snapshot fork",
+    "confirmed_root_cause": "Copy-on-write overhead during RDB fork collided with high pubsub subscriber backlog",
+    "effective_steps": [
+      "Adjust client-output-buffer-limit for pubsub clients",
+      "Stagger RDB snapshot schedule away from peak traffic",
+      "Monitor memory utilization below 80 percent of maxmemory"
+    ],
+    "resolution_time_minutes": 31,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-007",
+    "asset_type": "WORKLOAD",
+    "service": "billing-api",
+    "domain": "container",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Container terminated repeatedly with exit code 137 OOMKilled and RSS climbed monotonically",
+    "confirmed_root_cause": "Unbounded in-memory PDF export buffer leaked heap memory under concurrent requests",
+    "effective_steps": [
+      "Roll back leaking billing-api deployment",
+      "Verify steady-state container memory utilization stays below 80 percent",
+      "Confirm zero restart loops for 15 minutes"
+    ],
+    "resolution_time_minutes": 16,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-008",
+    "asset_type": "NODE",
+    "service": "worker-batch",
+    "domain": "container",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "Batch worker pod entered OOMKilled restart loop after traffic burst amplified downstream retry buffers",
+    "confirmed_root_cause": "Cgroup memory limit too low for concurrent retry queue size after release update",
+    "effective_steps": [
+      "Verify retry backoff settings on downstream callers",
+      "Increase container memory limit with operator approval",
+      "Monitor RSS stability post change"
+    ],
+    "resolution_time_minutes": 22,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-009",
+    "asset_type": "NODE",
+    "service": null,
+    "domain": "storage",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Disk utilization reached 97 percent on /var/log filesystem filling up with unrotated debug logs",
+    "confirmed_root_cause": "Debug log level left enabled on collector daemon bypassed logrotate retention",
+    "effective_steps": [
+      "Reset collector log level from debug to info",
+      "Archive and prune rotated log bundles after verification",
+      "Confirm filesystem available bytes recover above 25 percent"
+    ],
+    "resolution_time_minutes": 14,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-010",
+    "asset_type": "NODE",
+    "service": null,
+    "domain": "storage",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "No space left on device ENOSPC despite df showing 60 percent free bytes; node_filesystem_files_free near zero",
+    "confirmed_root_cause": "Orphaned PHP session temp files exhausted 100 percent of filesystem inodes",
+    "effective_steps": [
+      "Locate directory with millions of tiny temp files",
+      "Prune stale session files in bounded batches after service owner confirmation",
+      "Enable scheduled cleanup job and verify free inodes exceed 20 percent"
+    ],
+    "resolution_time_minutes": 27,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-011",
+    "asset_type": "STORAGE",
+    "service": null,
+    "domain": "storage",
+    "rack_zone": "zone-c",
+    "env": "prod",
+    "symptoms_summary": "NVMe timeout warnings and node_filesystem_readonly flipped to 1 causing EROFS read-only file system errors",
+    "confirmed_root_cause": "Degraded NVMe SSD controller triggered kernel read-only remount to protect data",
+    "effective_steps": [
+      "Do not force-remount read-only filesystem as read-write",
+      "Drain stateful workloads to healthy replica node",
+      "Replace faulty NVMe drive during maintenance window"
+    ],
+    "resolution_time_minutes": 75,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-012",
+    "asset_type": "NODE",
+    "service": null,
+    "domain": "storage",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "High disk_io_await_ms and blocked task warnings during concurrent database compaction and nightly snapshot backup",
+    "confirmed_root_cause": "Overlapping backup I/O saturated NVMe IOPS queue depth on shared volume",
+    "effective_steps": [
+      "Throttle nightly backup bandwidth and stagger schedule",
+      "Verify top I/O consumer processes return to baseline",
+      "Confirm commit latency recovers below 5ms"
+    ],
+    "resolution_time_minutes": 29,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-013",
+    "asset_type": "NODE",
+    "service": null,
+    "domain": "compute",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Sustained node CPU load average above 2x vCPU count with scheduler throttling across workloads",
+    "confirmed_root_cause": "Runaway regex backtracking loop in log parser consumed all host CPU cores",
+    "effective_steps": [
+      "Identify top CPU-consuming process and capture stack profile",
+      "Throttle or roll back offending log parser config",
+      "Confirm load average returns below 1x vCPU count"
+    ],
+    "resolution_time_minutes": 18,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-014",
+    "asset_type": "SERVER",
+    "service": null,
+    "domain": "compute",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "High CPU steal time and noisy neighbor contention degraded p99 latency on co-located database server",
+    "confirmed_root_cause": "Bursting analytics batch job competed for CPU quota on shared hypervisor host",
+    "effective_steps": [
+      "Compare CPU steal and user utilization metrics",
+      "Enforce CPU pinning/quota limits on analytics workloads",
+      "Verify p99 latency drops back within SLA"
+    ],
+    "resolution_time_minutes": 34,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-015",
+    "asset_type": "NETWORK",
+    "service": null,
+    "domain": "network",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "node_network_receive_drop_total spiked with TCP retransmits and intermittent connection reset by peer errors",
+    "confirmed_root_cause": "NIC ring buffer overflow and faulty optic transceiver on rack top-of-rack switch uplink",
+    "effective_steps": [
+      "Check whether drops affect single host or entire rack switch",
+      "Throttle east-west bulk backup transfers",
+      "Engage NOC to replace degraded optical transceiver"
+    ],
+    "resolution_time_minutes": 52,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-016",
+    "asset_type": "NETWORK",
+    "service": null,
+    "domain": "network",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "Cross-node packet drops and MTU fragmentation timeouts began immediately after CNI overlay upgrade",
+    "confirmed_root_cause": "MTU mismatch between host NIC 9000 and overlay interface 1500 dropped jumbo frames",
+    "effective_steps": [
+      "Compare NIC and overlay MTU configuration on affected nodes",
+      "Roll back MTU mismatch via approved network change",
+      "Verify packet drop counter flatlines and RTT normalizes"
+    ],
+    "resolution_time_minutes": 41,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-017",
+    "asset_type": "WORKLOAD",
+    "service": "coredns",
+    "domain": "network",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Multiple services emitted no such host, SERVFAIL, and 5-second DNS resolution timeouts simultaneously",
+    "confirmed_root_cause": "Conntrack table exhaustion on CoreDNS nodes dropped UDP DNS responses",
+    "effective_steps": [
+      "Inspect CoreDNS forward healthcheck failures and conntrack usage",
+      "Scale resolver replicas and increase conntrack limits",
+      "Confirm DNS lookup latency returns below 10ms"
+    ],
+    "resolution_time_minutes": 25,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-018",
+    "asset_type": "NETWORK",
+    "service": "coredns",
+    "domain": "network",
+    "rack_zone": "zone-c",
+    "env": "prod",
+    "symptoms_summary": "Temporary failure in name resolution across zone-c following upstream DNS forwarder firewall change",
+    "confirmed_root_cause": "Egress ACL rule blocked UDP/TCP port 53 to secondary upstream DNS forwarder",
+    "effective_steps": [
+      "Test DNS resolution from healthy diagnostic node",
+      "Roll back faulty egress firewall rule through change control",
+      "Confirm error rate drops to zero across zone-c"
+    ],
+    "resolution_time_minutes": 21,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-019",
+    "asset_type": "RACK",
+    "service": null,
+    "domain": "thermal_power",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Rack inlet thermal temperature exceeded threshold and CRAC cooling unit alarm triggered",
+    "confirmed_root_cause": "Failed CRAC fan belt reduced cold-aisle airflow across rack row B",
+    "effective_steps": [
+      "Verify ambient inlet temperature sensors and fan RPM readings",
+      "Notify facility ops to switch backup CRAC unit online",
+      "Monitor thermal trend until inlet drops below safe threshold"
+    ],
+    "resolution_time_minutes": 48,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-020",
+    "asset_type": "SECURITY",
+    "service": "otlp-ingress",
+    "domain": "security",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Agents stopped pushing OTLP metrics logging x509 certificate has expired and tls handshake error",
+    "confirmed_root_cause": "Automated renewal webhook failed silently leaving otlp-ingress leaf certificate expired",
+    "effective_steps": [
+      "Inspect certificate NotAfter and CA chain on otlp-ingress",
+      "Renew certificate via internal CA workflow without disabling TLS verification",
+      "Confirm agent OTLP ingestion resumes cleanly"
+    ],
+    "resolution_time_minutes": 23,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-021",
+    "asset_type": "SECURITY",
+    "service": "fleet-manager",
+    "domain": "security",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "TLS bad certificate errors across fleet-manager mTLS connections caused by 12-minute NTP clock skew",
+    "confirmed_root_cause": "Host NTP daemon stopped syncing making freshly issued NotBefore timestamps appear in the future",
+    "effective_steps": [
+      "Check NTP sync status on client and server nodes",
+      "Restore NTP clock synchronization before rotating certs",
+      "Verify mTLS heartbeats resume without errors"
+    ],
+    "resolution_time_minutes": 17,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-022",
+    "asset_type": "AGENT",
+    "service": "telemetry-agent",
+    "domain": "security",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "telemetry-agent failed heartbeats with 401 unauthorized and token revoked after host OS reinstall",
+    "confirmed_root_cause": "Previous uninstall workflow revoked agent token while reinstalled host reused stale credentials",
+    "effective_steps": [
+      "Verify agent status and audit log revocation reason in fleet-manager",
+      "Re-enroll host using fresh bootstrap token",
+      "Confirm heartbeats and node_id labels resume cleanly"
+    ],
+    "resolution_time_minutes": 12,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-023",
+    "asset_type": "WORKLOAD",
+    "service": "fleet-manager",
+    "domain": "deployment_change",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Config reload error and crashloop regression after deploy hit canary rollout wave nodes",
+    "confirmed_root_cause": "Rollout wave pushed collector config containing deprecated YAML receiver key",
+    "effective_steps": [
+      "Pause active fleet rollout wave immediately",
+      "Roll back affected wave to last known good config digest",
+      "Verify error ratio and restart counts return to baseline"
+    ],
+    "resolution_time_minutes": 15,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-024",
+    "asset_type": "WORKLOAD",
+    "service": "core-backend",
+    "domain": "observability",
+    "rack_zone": "zone-a",
+    "env": "prod",
+    "symptoms_summary": "Stale missing telemetry gap reported for healthy node while heartbeat age exceeded threshold",
+    "confirmed_root_cause": "Collector exporter queue stalled after transient downstream OTLP gateway restart",
+    "effective_steps": [
+      "Verify host OS and workload remain healthy independently",
+      "Inspect otel-gateway readiness and collector exporter queue metrics",
+      "Confirm telemetry freshness returns below staleness threshold"
+    ],
+    "resolution_time_minutes": 13,
+    "verified_by_engineer": true
+  },
+  {
+    "incident_id": "inc-syn-025",
+    "asset_type": "NODE",
+    "service": "telemetry-agent",
+    "domain": "observability",
+    "rack_zone": "zone-b",
+    "env": "prod",
+    "symptoms_summary": "Target heartbeat absent alert fired across node-b after unexpected host power loss",
+    "confirmed_root_cause": "Unexpected PDU breaker trip disconnected power to node-b chassis",
+    "effective_steps": [
+      "Confirm whether neighboring hosts in rack lost heartbeat simultaneously",
+      "Coordinate with datacenter ops to verify power supply status",
+      "Monitor node recovery and full telemetry resumption"
+    ],
+    "resolution_time_minutes": 36,
+    "verified_by_engineer": true
+  }
+]

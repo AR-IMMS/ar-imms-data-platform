@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ai_runtime.app import app
-from contracts.investigation import InvestigationRequest
+from contracts.v1 import InvestigationRequestV1
 from eval.golden.synth import generate_synthetic_run
 from storage.config_loader import load_bundle
 from storage.layout import parse_experiment_id
@@ -92,15 +92,20 @@ def test_synth_generator_determinism(tmp_path: Path) -> None:
         assert h1 == h2
 
 
-def test_ai_runtime_healthz_and_contract_smoke() -> None:
+def test_ai_runtime_healthz_and_contract_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "smoke-dispatch-token")
     client = TestClient(app)
     resp = client.get("/healthz")
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "service": "ai-runtime"}
 
-    req = InvestigationRequest(incident_id="inc-001", asset_ref="host:node-01", title="CPU spike")
-    post_resp = client.post("/v1/investigations", json=req.model_dump())
+    req = InvestigationRequestV1(incident_id="inc-001", asset_ref="host:node-01", title="CPU spike")
+    post_resp = client.post(
+        "/v1/investigations",
+        headers={"Authorization": "Bearer smoke-dispatch-token"},
+        json=req.model_dump(),
+    )
     assert post_resp.status_code == 200
     body = post_resp.json()
     assert body["incident_id"] == "inc-001"
-    assert body["status"] == "insufficient_evidence"
+    assert body["status"] == "abstain"
