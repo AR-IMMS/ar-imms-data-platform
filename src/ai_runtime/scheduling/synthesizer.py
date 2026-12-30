@@ -62,6 +62,7 @@ class SchedulingSynthesizerLLM(Protocol):
 
 SCHEDULING_SYNTHESIS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "required": ["rationale", "checklist_draft"],
     "properties": {
         "rationale": {"type": "string"},
@@ -69,7 +70,8 @@ SCHEDULING_SYNTHESIS_JSON_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["title"],
+                "additionalProperties": False,
+                "required": ["title", "runbook_ref"],
                 "properties": {
                     "title": {"type": "string"},
                     "runbook_ref": {"type": ["string", "null"]},

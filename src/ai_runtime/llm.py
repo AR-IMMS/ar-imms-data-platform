@@ -388,6 +388,38 @@ class OpenAICompatibleLLMProvider:
         return self._parse_response(data, int((time.monotonic() - t0) * 1000))
 
 
+def _to_gemini_schema(schema: Any) -> Any:
+    """Recursively translate JSON Schema to Gemini's OpenAPI 3.0 subset."""
+    if isinstance(schema, list):
+        return [_to_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    nullable = bool(schema.get("nullable", False))
+    for key, value in schema.items():
+        if key in {"additionalProperties", "$schema"}:
+            continue
+        if key == "type" and isinstance(value, list):
+            non_null = [t for t in value if t != "null"]
+            if "null" in value:
+                nullable = True
+            if len(non_null) == 1:
+                out["type"] = non_null[0]
+            elif non_null:
+                out["anyOf"] = [{"type": t} for t in non_null]
+            continue
+        if key in {"properties", "items", "anyOf", "oneOf", "allOf"}:
+            if key == "properties" and isinstance(value, dict):
+                out[key] = {pk: _to_gemini_schema(pv) for pk, pv in value.items()}
+            else:
+                out[key] = _to_gemini_schema(value)
+            continue
+        out[key] = value
+    if nullable:
+        out["nullable"] = True
+    return out
+
+
 class AnthropicLLMProvider:
     """Adapter for Anthropic Messages API (Claude) with forced tool-use structured output."""
 
@@ -431,16 +463,21 @@ class AnthropicLLMProvider:
                     system_parts.append(msg.content)
                 continue
             if msg.role == "tool":
-                encoded.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": msg.tool_call_id or "call-1",
-                            "content": msg.content,
-                        }
-                    ],
-                })
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "call-1",
+                    "content": msg.content,
+                }
+                if (
+                    encoded
+                    and encoded[-1]["role"] == "user"
+                    and isinstance(encoded[-1]["content"], list)
+                    and encoded[-1]["content"]
+                    and encoded[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    encoded[-1]["content"].append(block)
+                else:
+                    encoded.append({"role": "user", "content": [block]})
                 continue
             if msg.role == "assistant" and msg.tool_calls:
                 blocks: list[dict[str, Any]] = []
@@ -616,17 +653,22 @@ class GeminiLLMProvider:
                     payload = json.loads(msg.content)
                 except (json.JSONDecodeError, TypeError, ValueError):
                     payload = {"result": msg.content}
-                contents.append({
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": {
-                                "name": msg.name or "tool",
-                                "response": payload if isinstance(payload, dict) else {"result": payload},
-                            }
-                        }
-                    ],
-                })
+                fr_obj: dict[str, Any] = {
+                    "name": msg.name or "tool",
+                    "response": payload if isinstance(payload, dict) else {"result": payload},
+                }
+                if msg.tool_call_id and not msg.tool_call_id.startswith("gemini-call-"):
+                    fr_obj["id"] = msg.tool_call_id
+                fr_part = {"functionResponse": fr_obj}
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and contents[-1]["parts"]
+                    and "functionResponse" in contents[-1]["parts"][0]
+                ):
+                    contents[-1]["parts"].append(fr_part)
+                else:
+                    contents.append({"role": "user", "parts": [fr_part]})
                 continue
             role = "model" if msg.role == "assistant" else "user"
             parts: list[dict[str, Any]] = []
@@ -655,6 +697,8 @@ class GeminiLLMProvider:
         text_chunks: list[str] = []
         tool_calls: list[LLMToolCall] = []
         for part in parts:
+            if part.get("thought") is True:
+                continue
             if "text" in part and part["text"] is not None:
                 text_chunks.append(str(part["text"]))
             if isinstance(part.get("functionCall"), dict):
@@ -711,11 +755,8 @@ class GeminiLLMProvider:
         }
         if system_instr:
             body["systemInstruction"] = system_instr
-        # Strip JSON Schema keys unsupported by Gemini's OpenAPI subset.
-        gemini_schema = {
-            k: v for k, v in json_schema.items() if k not in {"additionalProperties", "$schema"}
-        }
-        body["generationConfig"]["responseSchema"] = gemini_schema
+        # Recursively normalize JSON Schema to Gemini's OpenAPI 3.0 subset.
+        body["generationConfig"]["responseSchema"] = _to_gemini_schema(json_schema)
         t0 = time.monotonic()
         data = _http_post_json(
             self._endpoint(),
