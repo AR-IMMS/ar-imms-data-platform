@@ -203,9 +203,9 @@ class GeminiEmbedderProvider:
         self,
         *,
         api_key: str,
-        model_name: str = "text-embedding-004",
+        model_name: str = "gemini-embedding-001",
         base_url: str = "https://generativelanguage.googleapis.com",
-        dim: int = 768,
+        dim: int | None = None,
         sparse_buckets: int = 65_536,
         timeout_s: float = 20.0,
     ) -> None:
@@ -214,7 +214,7 @@ class GeminiEmbedderProvider:
         self._api_key = api_key.strip()
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
-        self.dim = dim
+        self.dim = dim if dim is not None else (3072 if model_name == "gemini-embedding-001" else 768)
         self.sparse_buckets = sparse_buckets
         self.timeout_s = timeout_s
 
@@ -307,7 +307,7 @@ def create_embedder_from_env() -> HybridEmbedder:
     default_models = {
         "fastembed_local": "BAAI/bge-small-en-v1.5",
         "openai_api": "text-embedding-3-small",
-        "gemini_api": "text-embedding-004",
+        "gemini_api": "gemini-embedding-001",
         "local_hash": "blake2b-rp-256",
     }
     model = os.environ.get("EMBEDDER_MODEL", "").strip() or default_models.get(

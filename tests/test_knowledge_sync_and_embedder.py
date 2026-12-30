@@ -98,7 +98,12 @@ def test_pluggable_embedder_adapters_and_fallback(monkeypatch: pytest.MonkeyPatc
     dense, sp_idx, sp_val = oai.embed("postgres lock timeout")
     assert dense == [0.5, 0.5, 0.0, 0.0] and oai.dim == 4 and len(sp_idx) == len(sp_val) > 0
 
+    gem_default = GeminiEmbedderProvider(api_key="g-key")
+    assert gem_default.model_name == "gemini-embedding-001"
+    assert gem_default.dim == 3072
+
     gem = GeminiEmbedderProvider(api_key="g-key", model_name="text-embedding-004")
+    assert gem.dim == 768
     gdense, _, _ = gem.embed("oom killed")
     assert gdense == [0.1, 0.2, 0.3, 0.4] and gem.dim == 4
 

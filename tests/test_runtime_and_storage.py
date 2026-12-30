@@ -109,3 +109,144 @@ def test_ai_runtime_healthz_and_contract_smoke(monkeypatch: pytest.MonkeyPatch) 
     body = post_resp.json()
     assert body["incident_id"] == "inc-001"
     assert body["status"] == "abstain"
+
+
+def test_server_tool_registry_wires_lgtm_clients() -> None:
+    from types import SimpleNamespace
+
+    from contracts.common import EvidenceRef
+    from contracts.v1 import MetricAvailabilityV1, ToolContextV1
+    from snapshot_builder.clients.base import LogEntryRow, MetricPointRow, TraceSpanRow
+    from snapshot_builder.server import _build_tool_registry_from_env
+
+    class _FakeMetrics:
+        def fetch_metrics_with_availability(self, nodes, window, *, groups=None):
+            _ = (nodes, window, groups)
+            return (
+                [
+                    MetricPointRow(
+                        ts_ms=1000,
+                        asset_ref="node:n1",
+                        node_id="n1",
+                        metric_name="host.cpu.utilization",
+                        value=0.85,
+                    )
+                ],
+                [EvidenceRef(source="prometheus", query_ref="cpu")],
+                [
+                    MetricAvailabilityV1(
+                        metric_name="host.thermal.temp_c",
+                        group="thermal_hardware",
+                        status="missing_no_series",
+                        series_count=0,
+                    )
+                ],
+            )
+
+    class _FakeLogs:
+        def fetch_logs(self, nodes, window):
+            _ = (nodes, window)
+            return (
+                [
+                    LogEntryRow(
+                        ts_ms=1000,
+                        asset_ref="node:n1",
+                        node_id="n1",
+                        service="api",
+                        severity="ERROR",
+                        body="oom killed",
+                    )
+                ],
+                [EvidenceRef(source="loki", query_ref="{node_id='n1'}")],
+            )
+
+    class _FakeTraces:
+        def fetch_traces(self, nodes, window):
+            _ = (nodes, window)
+            return (
+                [
+                    TraceSpanRow(
+                        trace_id="t1",
+                        asset_ref="workload:api",
+                        service="api",
+                        start_ts_ms=1000,
+                        duration_ms=250.0,
+                        status_code="STATUS_CODE_ERROR",
+                        http_status=500,
+                    )
+                ],
+                [EvidenceRef(source="tempo", query_ref="api")],
+            )
+
+    fake_provider = SimpleNamespace(
+        builder=SimpleNamespace(
+            metrics_client=_FakeMetrics(),
+            logs_client=_FakeLogs(),
+            traces_client=_FakeTraces(),
+        )
+    )
+    reg = _build_tool_registry_from_env(fake_provider, None, None)  # type: ignore[arg-type]
+    import time
+
+    ctx = ToolContextV1(
+        run_id="run-test-1",
+        actor_id="u1",
+        actor_role="IT_ADMIN",
+        allowed_permissions=["monitoring:read", "incident:read", "asset:read"],
+        deadline_ts=time.monotonic() + 30.0,
+    )
+
+    m_res = reg.execute("c1", "query_metrics_catalog", {"asset_refs": ["node:n1"]}, ctx, {})
+    assert m_res.ok is True
+    assert m_res.data["series"]["node:n1|host.cpu.utilization"]["latest"] == 0.85
+    assert "host.thermal.temp_c" in m_res.missing_metrics
+
+    l_res = reg.execute("c2", "query_loki_logs", {"asset_ref": "node:n1", "service": "api"}, ctx, {})
+    assert l_res.ok is True and len(l_res.data) == 1
+
+    t_res = reg.execute("c3", "query_tempo_traces", {"service": "api", "only_errors": True}, ctx, {})
+    assert t_res.ok is True and len(t_res.data) == 1
+
+
+def test_seed_runbooks_retries_and_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contracts.v1 import SyncStatsV1
+    from knowledge.embedder import LocalHybridEmbedder
+    from snapshot_builder.server import _seed_runbooks_if_configured
+
+    rb_dir = tmp_path / "runbooks"
+    rb_dir.mkdir()
+    monkeypatch.setenv("QDRANT_SEED_RUNBOOKS_DIR", str(rb_dir))
+    monkeypatch.setenv("QDRANT_RUNBOOKS_COLLECTION", "runbooks")
+
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    class _FakeIndexer:
+        def __init__(self, *, qdrant_url: str, embedder: object) -> None:
+            _ = (qdrant_url, embedder)
+
+        def sync_runbooks_dir(self, path: Path, collection: str = "runbooks") -> SyncStatsV1:
+            assert path == rb_dir
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ConnectionError("qdrant booting")
+            return SyncStatsV1(
+                collection=collection,
+                docs_scanned=2,
+                docs_updated=2,
+                docs_skipped_unchanged=0,
+                stale_points_deleted=0,
+                upserted_points=6,
+            )
+
+    upserted = _seed_runbooks_if_configured(
+        qdrant_url="http://qdrant:6333",
+        embedder=LocalHybridEmbedder(),
+        indexer_factory=_FakeIndexer,  # type: ignore[arg-type]
+        sleep_fn=sleeps.append,
+        max_attempts=3,
+        retry_delay_s=0.1,
+    )
+    assert upserted == 6
+    assert attempts["count"] == 2
+    assert sleeps == [0.1]

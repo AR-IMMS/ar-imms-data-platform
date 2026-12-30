@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
+from ai_runtime.llm import NoopLLMProvider, create_llm_client_from_env
 from ai_runtime.scheduling.agent import (
     post_scheduling_callback,
     run_proactive_scan,
@@ -16,7 +17,7 @@ from ai_runtime.scheduling.agent import (
 )
 from ai_runtime.scheduling.solver import format_utc
 from ai_runtime.scheduling.synthesizer import (
-    GeminiSchedulingLLMProvider,
+    LLMClientSchedulingAdapter,
     SchedulingKnowledgePort,
     SchedulingSynthesizerLLM,
 )
@@ -69,11 +70,10 @@ def _verify_scheduling_dispatch_token(authorization: str | None) -> None:
 def _resolve_default_llm(llm: SchedulingSynthesizerLLM | None) -> SchedulingSynthesizerLLM | None:
     if llm is not None:
         return llm
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    client = create_llm_client_from_env()
+    if client is None or isinstance(client, NoopLLMProvider):
         return None
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    return GeminiSchedulingLLMProvider(api_key, model=model)
+    return LLMClientSchedulingAdapter(client)
 
 
 def _resolve_default_retriever(
