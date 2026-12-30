@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ai_runtime.harness.core_client import CoreBackendReadOnlyClient
@@ -138,6 +140,57 @@ class ToolRegistry:
         return self._post_hook.process(result, entry.policy)
 
 
+_CANONICAL_PREFIXES = ("asset:", "rack:", "room:", "site:", "workload:")
+
+
+def _unwrap_envelope(payload: Any) -> Any:
+    if isinstance(payload, dict) and "data" in payload:
+        return payload["data"]
+    return payload
+
+
+def _resolve_canonical_asset(
+    core_client: CoreBackendReadOnlyClient,
+    raw_ref: str,
+) -> tuple[str | None, str | None]:
+    """Resolve canonical ``asset:<id>`` or human node name (e.g. ``Chennie``)."""
+    ref = raw_ref.strip()
+    if not ref:
+        return None, None
+    if ref.startswith(_CANONICAL_PREFIXES):
+        return ref, ref.split(":", 1)[1]
+
+    search_term = ref.split(":", 1)[1].strip() if ref.startswith("node:") else ref
+    if not hasattr(core_client, "search_assets"):
+        return ref, search_term
+
+    try:
+        matches = core_client.search_assets(search_term, limit=5)
+    except Exception:
+        return None, None
+    if not matches:
+        return None, None
+
+    target_lower = search_term.lower()
+    chosen = next(
+        (m for m in matches if str(m.get("name") or "").lower() == target_lower),
+        matches[0],
+    )
+    asset_id = str(chosen.get("id") or "").strip()
+    asset_ref = str(chosen.get("asset_ref") or (f"asset:{asset_id}" if asset_id else "")).strip()
+    return (asset_ref or None), (asset_id or None)
+
+
+def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def build_default_sre_tool_registry(
     *,
     core_client: CoreBackendReadOnlyClient | None = None,
@@ -151,7 +204,7 @@ def build_default_sre_tool_registry(
     reg = ToolRegistry()
 
     def _list_node_incidents(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
-        asset_ref = str(args.get("asset_ref") or "").strip() or None
+        raw_asset_ref = str(args.get("asset_ref") or "").strip() or None
         days = max(1, min(365, int(args.get("days") or ctx.default_lookback_days)))
         status = str(args.get("status") or "").strip() or None
         if core_client is None:
@@ -162,17 +215,50 @@ def build_default_sre_tool_registry(
                 error_code="NO_DATA",
                 error_message="core-backend client is not configured.",
             )
-        data = core_client.list_incidents(asset_ref=asset_ref, status=status, page_size=25)
+        from_iso = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        resolved_ref: str | None = raw_asset_ref
+        search_term: str | None = None
+        if raw_asset_ref:
+            found_ref, _ = _resolve_canonical_asset(core_client, raw_asset_ref)
+            if found_ref is not None:
+                resolved_ref = found_ref
+            else:
+                resolved_ref = None
+                search_term = (
+                    raw_asset_ref.split(":", 1)[1].strip()
+                    if raw_asset_ref.startswith("node:")
+                    else raw_asset_ref
+                )
+
+        kwargs: dict[str, Any] = {
+            "asset_ref": resolved_ref,
+            "status": status,
+            "page_size": 25,
+        }
+        if _supports_kwarg(core_client.list_incidents, "from_iso"):
+            kwargs["from_iso"] = from_iso
+        if search_term and _supports_kwarg(core_client.list_incidents, "search"):
+            kwargs["search"] = search_term
+
+        data = core_client.list_incidents(**kwargs)
         items = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else []
         return ToolResultV1(
             call_id="",
             tool_name="list_node_incidents",
             ok=True,
-            data={"asset_ref": asset_ref, "days": days, "incidents": items},
+            data={
+                "requested_asset_ref": raw_asset_ref,
+                "asset_ref": resolved_ref,
+                "days": days,
+                "from": from_iso,
+                "incidents": items,
+            },
             evidence_refs=[
                 EvidenceRef(
                     source="core_api",
-                    query_ref=f"GET /api/v1/incidents?asset_ref={asset_ref or '*'}&days={days}",
+                    query_ref=f"GET /api/v1/internal/sre/incidents?asset_ref={resolved_ref or '*'}&from={from_iso}",
                 )
             ],
         )
@@ -186,28 +272,46 @@ def build_default_sre_tool_registry(
                 call_id="", tool_name="get_incident_detail", ok=False,
                 error_code="NO_DATA", error_message="core-backend client is not configured.",
             )
-        data = core_client.get_incident(incident_id)
+        data = _unwrap_envelope(core_client.get_incident(incident_id))
         return ToolResultV1(
             call_id="", tool_name="get_incident_detail", ok=True, data=data,
-            evidence_refs=[EvidenceRef(source="core_api", query_ref=f"GET /api/v1/incidents/{incident_id}")],
+            evidence_refs=[
+                EvidenceRef(
+                    source="core_api",
+                    query_ref=f"GET /api/v1/internal/sre/incidents/{incident_id}",
+                )
+            ],
         )
 
     def _get_asset_topology(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
-        asset_ref = str(args.get("asset_ref") or "").strip()
-        if not asset_ref:
+        raw_ref = str(args.get("asset_ref") or "").strip()
+        if not raw_ref:
             raise ValueError("asset_ref is required")
         if core_client is None:
             return ToolResultV1(
                 call_id="", tool_name="get_asset_topology", ok=False,
                 error_code="NO_DATA", error_message="core-backend client is not configured.",
             )
-        asset_id = asset_ref.split(":", 1)[-1]
-        asset = core_client.get_asset(asset_id)
-        blast = core_client.get_blast_radius(asset_ref, depth=2)
+        canonical_ref, asset_id = _resolve_canonical_asset(core_client, raw_ref)
+        if not canonical_ref or not asset_id:
+            return ToolResultV1(
+                call_id="",
+                tool_name="get_asset_topology",
+                ok=False,
+                error_code="NO_DATA",
+                error_message=f"Asset '{raw_ref}' was not found in core-backend.",
+            )
+        asset = _unwrap_envelope(core_client.get_asset(asset_id))
+        blast = _unwrap_envelope(core_client.get_blast_radius(canonical_ref, depth=2))
         return ToolResultV1(
             call_id="", tool_name="get_asset_topology", ok=True,
-            data={"asset": asset, "blast_radius": blast},
-            evidence_refs=[EvidenceRef(source="core_api", query_ref=f"GET /api/v1/asset-graph/blast-radius?asset_ref={asset_ref}")],
+            data={"asset_ref": canonical_ref, "asset": asset, "blast_radius": blast},
+            evidence_refs=[
+                EvidenceRef(
+                    source="core_api",
+                    query_ref=f"GET /api/v1/internal/sre/asset-graph/blast-radius?asset_ref={canonical_ref}&depth=2",
+                )
+            ],
         )
 
     def _query_metrics_catalog(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
@@ -298,7 +402,7 @@ def build_default_sre_tool_registry(
 
     reg.register(
         name="list_node_incidents",
-        description="List historical incidents for an asset_ref over the past N days.",
+        description="List historical incidents over the past N days. Accepts canonical asset:<id> or a human node/asset name (e.g. 'Chennie').",
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -323,7 +427,7 @@ def build_default_sre_tool_registry(
     )
     reg.register(
         name="get_asset_topology",
-        description="Fetch asset details, discovered stacks, and blast-radius dependency graph.",
+        description="Fetch asset details, discovered stacks, and blast-radius dependency graph. Accepts canonical asset:<id> or a human node/asset name (e.g. 'Chennie').",
         parameters_json_schema={
             "type": "object",
             "required": ["asset_ref"],
