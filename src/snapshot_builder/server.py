@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from collections import defaultdict
@@ -115,11 +116,15 @@ def _build_tool_registry_from_env(
                 avail = []
             grouped: dict[str, list[tuple[int, float]]] = defaultdict(list)
             for row in rows:
-                grouped[f"{row.asset_ref}|{row.metric_name}"].append((row.ts_ms, float(row.value)))
+                val = float(row.value)
+                if math.isfinite(val):
+                    grouped[f"{row.asset_ref}|{row.metric_name}"].append((row.ts_ms, val))
             series_summary: dict[str, dict[str, float | int]] = {}
             for key, points in grouped.items():
                 points.sort(key=lambda item: item[0])
                 vals = [v for _, v in points]
+                if not vals:
+                    continue
                 series_summary[key] = {
                     "count": len(vals),
                     "latest": round(vals[-1], 4),
@@ -263,9 +268,9 @@ _TOOL_REGISTRY = _build_tool_registry_from_env(
 async def _job_recovery_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
-            active_llm = create_llm_client_from_env()
             job = await asyncio.to_thread(_JOB_STORE.claim_next, "recovery-worker")
             if job is not None:
+                active_llm = create_llm_client_from_env()
                 await asyncio.to_thread(
                     execute_investigation_job,
                     job,

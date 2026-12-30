@@ -86,9 +86,10 @@ def _resolve_default_retriever(
     if not qdrant_url:
         return None
     try:
+        from knowledge.embedder import create_embedder_from_env
         from knowledge.retriever import KnowledgeRetriever
 
-        return KnowledgeRetriever(qdrant_url=qdrant_url)
+        return KnowledgeRetriever(qdrant_url=qdrant_url, embedder=create_embedder_from_env())
     except Exception as exc:
         logger.debug("Optional Qdrant retriever unavailable: %s", exc)
         return None

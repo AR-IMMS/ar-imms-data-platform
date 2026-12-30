@@ -307,21 +307,41 @@ def create_embedder(
             )
             return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     if config.provider == "openai_api":
-        return OpenAIEmbedderProvider(
-            base_url=config.api_base_url or "https://api.openai.com/v1",
-            api_key=config.api_key,
-            model_name=config.model_name,
-            sparse_buckets=config.sparse_buckets,
-            timeout_s=config.timeout_s,
-        )
+        try:
+            return OpenAIEmbedderProvider(
+                base_url=config.api_base_url or "https://api.openai.com/v1",
+                api_key=config.api_key,
+                model_name=config.model_name,
+                sparse_buckets=config.sparse_buckets,
+                timeout_s=config.timeout_s,
+            )
+        except Exception as exc:
+            if not allow_hash_fallback:
+                raise
+            logger.warning(
+                "openai_api embedder init failed (%s: %s); falling back to LocalHybridEmbedder",
+                type(exc).__name__,
+                exc,
+            )
+            return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     if config.provider == "gemini_api":
-        return GeminiEmbedderProvider(
-            api_key=config.api_key or "",
-            model_name=config.model_name,
-            base_url=config.api_base_url or "https://generativelanguage.googleapis.com",
-            sparse_buckets=config.sparse_buckets,
-            timeout_s=config.timeout_s,
-        )
+        try:
+            return GeminiEmbedderProvider(
+                api_key=config.api_key or "",
+                model_name=config.model_name,
+                base_url=config.api_base_url or "https://generativelanguage.googleapis.com",
+                sparse_buckets=config.sparse_buckets,
+                timeout_s=config.timeout_s,
+            )
+        except Exception as exc:
+            if not allow_hash_fallback:
+                raise
+            logger.warning(
+                "gemini_api embedder init failed (%s: %s); falling back to LocalHybridEmbedder",
+                type(exc).__name__,
+                exc,
+            )
+            return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     raise ValueError(f"Unsupported embedder provider: {config.provider}")
 
 

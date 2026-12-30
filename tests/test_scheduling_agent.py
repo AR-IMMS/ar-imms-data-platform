@@ -347,3 +347,23 @@ def test_resolve_default_llm_supports_flexible_providers(monkeypatch: pytest.Mon
     assert isinstance(gem, LLMClientSchedulingAdapter)
     assert isinstance(gem._llm, GeminiLLMProvider)
     assert gem._llm.model_name == "gemini-2.5-flash"
+
+
+def test_resolve_default_retriever_passes_configured_embedder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_runtime.scheduling.router import _resolve_default_retriever
+
+    captured: dict[str, Any] = {}
+    sentinel_embedder = object()
+
+    class _FakeRetriever:
+        def __init__(self, *, qdrant_url: str, embedder: Any = None) -> None:
+            captured["qdrant_url"] = qdrant_url
+            captured["embedder"] = embedder
+
+    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setattr("knowledge.embedder.create_embedder_from_env", lambda: sentinel_embedder)
+    monkeypatch.setattr("knowledge.retriever.KnowledgeRetriever", _FakeRetriever)
+
+    result = _resolve_default_retriever(None)
+    assert isinstance(result, _FakeRetriever)
+    assert captured == {"qdrant_url": "http://qdrant:6333", "embedder": sentinel_embedder}

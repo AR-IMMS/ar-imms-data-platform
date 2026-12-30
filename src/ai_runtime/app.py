@@ -461,7 +461,8 @@ def _execute_and_build(
     llm: LLMClientPort | None,
 ) -> tuple[IncidentBriefV1, str, int]:
     active_retriever = retriever or KnowledgeRetriever(
-        qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
+        qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+        embedder=create_embedder_from_env(),
     )
     active_llm = llm if llm is not None else create_llm_client_from_env()
 

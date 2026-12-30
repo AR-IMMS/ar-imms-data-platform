@@ -25,7 +25,6 @@ from ai_runtime.scheduling.solver import (
 )
 from ai_runtime.scheduling.synthesizer import (
     SCHEDULING_SYNTHESIS_JSON_SCHEMA,
-    GeminiSchedulingLLMProvider,
     LLMClientSchedulingAdapter,
     SchedulingKnowledgePort,
     SchedulingSynthesizerLLM,
@@ -36,7 +35,6 @@ from ai_runtime.scheduling.synthesizer import (
 __all__ = [
     "ConsolidationBatch",
     "ConsolidationConfig",
-    "GeminiSchedulingLLMProvider",
     "HardGuardrailFn",
     "LLMClientSchedulingAdapter",
     "SCHEDULING_SYNTHESIS_JSON_SCHEMA",
