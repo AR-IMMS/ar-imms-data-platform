@@ -279,3 +279,34 @@ def test_router_auth_and_async_202_callbacks(monkeypatch):
     assert p["urgency"] == "URGENT"
     assert p["target_asset_refs"] == ["asset:node-01"]
     assert p["fallback_reason_code"] == "LLM_NOT_CONFIGURED"
+
+
+def test_resolve_default_llm_supports_flexible_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_runtime.llm import GeminiLLMProvider, OpenAICompatibleLLMProvider
+    from ai_runtime.scheduling.router import _resolve_default_llm
+    from ai_runtime.scheduling.synthesizer import LLMClientSchedulingAdapter
+
+    for key in ("LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY", "GEMINI_API_KEY", "GEMINI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+    assert _resolve_default_llm(None) is None
+
+    monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("LLM_BASE_URL", "http://local-llm:8000/v1")
+    monkeypatch.setenv("LLM_MODEL", "qwen2.5-7b")
+    monkeypatch.setenv("LLM_API_KEY", "sk-local")
+    oai = _resolve_default_llm(None)
+    assert isinstance(oai, LLMClientSchedulingAdapter)
+    assert isinstance(oai._llm, OpenAICompatibleLLMProvider)
+    assert oai._llm.model_name == "qwen2.5-7b"
+    assert oai._llm.base_url == "http://local-llm:8000/v1"
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-secret")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    gem = _resolve_default_llm(None)
+    assert isinstance(gem, LLMClientSchedulingAdapter)
+    assert isinstance(gem._llm, GeminiLLMProvider)
+    assert gem._llm.model_name == "gemini-2.5-flash"

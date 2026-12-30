@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from ai_runtime.scheduling.solver import SolverOutput, parse_utc, resolve_dc_zone
+from contracts.v1 import LLMClientPort, LLMMessage
 from contracts.v1.scheduling import (
     ChecklistDraftItemV1,
     FallbackReasonCode,
@@ -59,6 +60,63 @@ class SchedulingSynthesizerLLM(Protocol):
     def synthesize_scheduling(self, prompt_payload: dict[str, Any]) -> dict[str, Any]: ...
 
 
+SCHEDULING_SYNTHESIS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["rationale", "checklist_draft"],
+    "properties": {
+        "rationale": {"type": "string"},
+        "checklist_draft": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "runbook_ref": {"type": ["string", "null"]},
+                },
+            },
+        },
+    },
+}
+
+
+class LLMClientSchedulingAdapter:
+    """Adapts any ``LLMClientPort`` provider to ``SchedulingSynthesizerLLM``."""
+
+    def __init__(self, llm: LLMClientPort) -> None:
+        self._llm = llm
+
+    def synthesize_scheduling(self, prompt_payload: dict[str, Any]) -> dict[str, Any]:
+        system = (
+            "You are a Data Center Maintenance Scheduling assistant. "
+            "Synthesize ONLY from the verified solver slots and RAG runbook citations below. "
+            "Never invent times, asset IDs, or runbooks. "
+            'Return strict JSON: {"rationale": str, "checklist_draft": [{"title": str, "runbook_ref": str|null}]}.'
+        )
+        messages = [
+            LLMMessage(role="system", content=system),
+            LLMMessage(
+                role="user",
+                content=f"VERIFIED_SCHEDULING_CONTEXT:\n{json.dumps(prompt_payload, ensure_ascii=False)}",
+            ),
+        ]
+        resp = self._llm.generate_structured(
+            messages,
+            json_schema=SCHEDULING_SYNTHESIS_JSON_SCHEMA,
+            schema_name="scheduling_synthesis",
+            temperature=0.1,
+        )
+        if isinstance(resp.parsed_json, dict):
+            return resp.parsed_json
+        text = _CODE_FENCE_RE.sub("", (resp.content or "").strip()).strip()
+        if not text:
+            raise ValueError("LLM returned empty scheduling synthesis response")
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("LLM returned non-object JSON")
+        return parsed
+
+
 class GeminiSchedulingLLMProvider:
     """Gemini JSON REST synthesizer for scheduling rationale & checklist (never logs API key)."""
 
@@ -85,7 +143,7 @@ class GeminiSchedulingLLMProvider:
         )
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self._api_key}"
+            f"{self.model}:generateContent"
         )
         body = json.dumps({
             "contents": [{"parts": [{"text": prompt}]}],
@@ -97,7 +155,10 @@ class GeminiSchedulingLLMProvider:
         http_req = Request(
             url,
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self._api_key,
+            },
             method="POST",
         )
         try:

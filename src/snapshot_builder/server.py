@@ -5,16 +5,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator
+import time
+from collections import defaultdict
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
 from ai_runtime.app import create_app, execute_investigation_job
-from ai_runtime.harness import CoreBackendReadOnlyClient
+from ai_runtime.harness import (
+    CoreBackendReadOnlyClient,
+    ToolRegistry,
+    build_default_sre_tool_registry,
+)
 from ai_runtime.llm import create_llm_client_from_env
-from contracts.v1 import DriftStorePort, InvestigationJobStorePort
-from knowledge.embedder import create_embedder_from_env
+from contracts.common import EvidenceRef
+from contracts.v1 import (
+    AssetGraphNodeV1,
+    DriftStorePort,
+    HorizonWindowV1,
+    InvestigationJobStorePort,
+)
+from knowledge.embedder import HybridEmbedder, create_embedder_from_env
 from knowledge.feedback_consumer import (
     FeedbackFlywheelConsumer,
     InMemoryDriftStore,
@@ -24,7 +38,7 @@ from knowledge.feedback_consumer import (
 from knowledge.indexer import KnowledgeIndexer
 from knowledge.retriever import KnowledgeRetriever
 from snapshot_builder.job_store import InMemoryInvestigationJobStore, MongoInvestigationJobStore
-from snapshot_builder.provider import default_snapshot_provider_from_env
+from snapshot_builder.provider import StoreBackedSnapshotProvider, default_snapshot_provider_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +69,179 @@ def _build_drift_store_from_env() -> DriftStorePort:
     return InMemoryDriftStore()
 
 
+def _make_asset_node(asset_ref: str) -> AssetGraphNodeV1:
+    local_id = asset_ref.split(":", 1)[-1] if ":" in asset_ref else asset_ref
+    return AssetGraphNodeV1(
+        ref=asset_ref,
+        kind="asset",
+        id=local_id,
+        name=local_id,
+        labels={"node_id": local_id, "ar_imms.node_id": local_id},
+    )
+
+
+def _make_window(window_minutes: int, *, step_s: int | None = None) -> HorizonWindowV1:
+    end_ms = int(time.time() * 1000)
+    start_ms = max(0, end_ms - max(1, window_minutes) * 60_000)
+    return HorizonWindowV1(start_ms=start_ms, end_ms=end_ms, step_s=step_s)
+
+
+def _build_tool_registry_from_env(
+    snapshot_provider: StoreBackedSnapshotProvider,
+    retriever: KnowledgeRetriever | None,
+    core_client: CoreBackendReadOnlyClient | None,
+) -> ToolRegistry:
+    """Wire LGTM read-only clients into the default SRE harness ToolRegistry."""
+    builder = snapshot_provider.builder
+    metrics_client = getattr(builder, "metrics_client", None)
+    logs_client = getattr(builder, "logs_client", None)
+    traces_client = getattr(builder, "traces_client", None)
+
+    metrics_query_fn: Callable[[list[str], list[str] | None, int], tuple[dict[str, Any], list[str], list[EvidenceRef]]] | None = None
+    if metrics_client is not None:
+        def _query_metrics(
+            asset_refs: list[str],
+            groups: list[str] | None,
+            window_minutes: int,
+        ) -> tuple[dict[str, Any], list[str], list[EvidenceRef]]:
+            nodes = [_make_asset_node(ref) for ref in asset_refs if ref.strip()]
+            window = _make_window(window_minutes, step_s=60)
+            if hasattr(metrics_client, "fetch_metrics_with_availability"):
+                rows, refs, avail = metrics_client.fetch_metrics_with_availability(
+                    nodes, window, groups=groups
+                )
+            else:
+                rows, refs = metrics_client.fetch_metrics(nodes, window)
+                avail = []
+            grouped: dict[str, list[tuple[int, float]]] = defaultdict(list)
+            for row in rows:
+                grouped[f"{row.asset_ref}|{row.metric_name}"].append((row.ts_ms, float(row.value)))
+            series_summary: dict[str, dict[str, float | int]] = {}
+            for key, points in grouped.items():
+                points.sort(key=lambda item: item[0])
+                vals = [v for _, v in points]
+                series_summary[key] = {
+                    "count": len(vals),
+                    "latest": round(vals[-1], 4),
+                    "avg": round(sum(vals) / len(vals), 4),
+                    "max": round(max(vals), 4),
+                }
+            missing = [
+                a.metric_name
+                for a in avail
+                if a.status in {"missing_no_series", "query_error"}
+            ]
+            return {"window_minutes": window_minutes, "series": series_summary}, missing, refs
+
+        metrics_query_fn = _query_metrics
+
+    logs_query_fn: Callable[[str, str | None, int, int], tuple[list[dict[str, Any]], list[EvidenceRef]]] | None = None
+    if logs_client is not None:
+        def _query_logs(
+            asset_ref: str,
+            service: str | None,
+            window_minutes: int,
+            limit: int,
+        ) -> tuple[list[dict[str, Any]], list[EvidenceRef]]:
+            nodes = [_make_asset_node(asset_ref)] if asset_ref.strip() else []
+            rows, refs = logs_client.fetch_logs(nodes, _make_window(window_minutes))
+            if service:
+                svc_l = service.lower()
+                rows = [r for r in rows if svc_l in (r.service or "").lower()]
+            return [r.to_dict() for r in rows[-max(1, limit):]], refs
+
+        logs_query_fn = _query_logs
+
+    traces_query_fn: Callable[[str, int, bool, int], tuple[list[dict[str, Any]], list[EvidenceRef]]] | None = None
+    if traces_client is not None:
+        def _query_traces(
+            service: str,
+            window_minutes: int,
+            only_errors: bool,
+            limit: int,
+        ) -> tuple[list[dict[str, Any]], list[EvidenceRef]]:
+            node = AssetGraphNodeV1(
+                ref=f"workload:{service}",
+                kind="workload",
+                id=service,
+                name=service,
+                labels={"service_name": service, "service": service},
+            )
+            rows, refs = traces_client.fetch_traces([node], _make_window(window_minutes))
+            if only_errors:
+                rows = [
+                    r for r in rows
+                    if "ERROR" in (r.status_code or "").upper() or r.http_status >= 500
+                ]
+            return [r.to_dict() for r in rows[:max(1, limit)]], refs
+
+        traces_query_fn = _query_traces
+
+    return build_default_sre_tool_registry(
+        core_client=core_client,
+        retriever=retriever,
+        metrics_query_fn=metrics_query_fn,
+        logs_query_fn=logs_query_fn,
+        traces_query_fn=traces_query_fn,
+    )
+
+
+def _seed_runbooks_if_configured(
+    *,
+    qdrant_url: str,
+    embedder: HybridEmbedder,
+    indexer_factory: Callable[..., KnowledgeIndexer] = KnowledgeIndexer,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = 3,
+    retry_delay_s: float = 5.0,
+) -> int:
+    """Idempotently sync bundled runbooks into Qdrant when enabled via env vars."""
+    auto_seed = os.environ.get("QDRANT_AUTO_SEED_RUNBOOKS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    seed_dir_raw = os.environ.get("QDRANT_SEED_RUNBOOKS_DIR", "").strip()
+    if not seed_dir_raw and auto_seed:
+        default_dir = Path("/app/definitions/runbooks")
+        if default_dir.is_dir():
+            seed_dir_raw = str(default_dir)
+    if not seed_dir_raw:
+        return 0
+    seed_dir = Path(seed_dir_raw)
+    if not seed_dir.is_dir():
+        logger.warning("Qdrant runbook seed dir not found: %s", seed_dir)
+        return 0
+
+    collection = os.environ.get("QDRANT_RUNBOOKS_COLLECTION", "runbooks").strip() or "runbooks"
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            indexer = indexer_factory(qdrant_url=qdrant_url, embedder=embedder)
+            stats = indexer.sync_runbooks_dir(seed_dir, collection=collection)
+            logger.info(
+                "Qdrant runbook sync complete collection=%s scanned=%d updated=%d skipped=%d deleted=%d upserted=%d",
+                stats.collection,
+                stats.docs_scanned,
+                stats.docs_updated,
+                stats.docs_skipped_unchanged,
+                stats.stale_points_deleted,
+                stats.upserted_points,
+            )
+            return stats.upserted_points
+        except Exception as exc:
+            logger.warning(
+                "Qdrant runbook sync failed attempt=%d/%d dir=%s error=%s: %s",
+                attempt,
+                max_attempts,
+                seed_dir,
+                type(exc).__name__,
+                exc,
+            )
+            if attempt < max_attempts:
+                sleep_fn(retry_delay_s)
+    return 0
+
+
 _SNAPSHOT_PROVIDER = default_snapshot_provider_from_env()
 _JOB_STORE = _build_job_store_from_env()
 _DRIFT_STORE = _build_drift_store_from_env()
@@ -66,6 +253,11 @@ _CORE_BASE_URL = (
     or os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
 )
 _CORE_CLIENT = CoreBackendReadOnlyClient(_CORE_BASE_URL) if _CORE_BASE_URL else None
+_TOOL_REGISTRY = _build_tool_registry_from_env(
+    _SNAPSHOT_PROVIDER,
+    _RETRIEVER,
+    _CORE_CLIENT,
+)
 
 
 async def _job_recovery_loop(stop_event: asyncio.Event) -> None:
@@ -97,7 +289,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     nc = None
     if nats_url:
         try:
-            qdrant_url = os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
             consumer = FeedbackFlywheelConsumer(
                 indexer=KnowledgeIndexer(qdrant_url=_QDRANT_URL, embedder=_EMBEDDER),
                 collection=os.environ.get("QDRANT_INCIDENTS_COLLECTION", "incident_cases"),
@@ -115,15 +306,23 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     stop_event = asyncio.Event()
     recovery_task = asyncio.create_task(_job_recovery_loop(stop_event))
+    seed_task = asyncio.create_task(
+        asyncio.to_thread(
+            _seed_runbooks_if_configured,
+            qdrant_url=_QDRANT_URL,
+            embedder=_EMBEDDER,
+        )
+    )
     try:
         yield
     finally:
         stop_event.set()
-        recovery_task.cancel()
-        try:
-            await recovery_task
-        except asyncio.CancelledError:
-            pass
+        for task in (recovery_task, seed_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         if nc is not None:
             try:
                 await nc.drain()
@@ -137,5 +336,6 @@ app = create_app(
     job_store=_JOB_STORE,
     drift_store=_DRIFT_STORE,
     core_client=_CORE_CLIENT,
+    tool_registry=_TOOL_REGISTRY,
     lifespan=_lifespan,
 )
