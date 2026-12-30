@@ -6,8 +6,6 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Protocol, Sequence
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from ai_runtime.scheduling.solver import SolverOutput, parse_utc, resolve_dc_zone
 from contracts.v1 import LLMClientPort, LLMMessage
@@ -23,12 +21,12 @@ _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 _FALLBACK_NOTICES: dict[FallbackReasonCode, str] = {
     FallbackReasonCode.LLM_NOT_CONFIGURED: (
-        "[CẢNH BÁO: LLM chưa được cấu hình — cần cung cấp GEMINI_API_KEY để kích hoạt phân tích AI. "
+        "[CẢNH BÁO: LLM chưa được cấu hình — cần cung cấp LLM_API_KEY / GEMINI_API_KEY để kích hoạt phân tích AI. "
         "Các khung giờ đề xuất bên dưới chỉ được tính bởi bộ giải quy tắc cứng (Change Freeze / N+1), "
         "KHÔNG phải phân tích hoặc suy luận từ LLM.]"
     ),
     FallbackReasonCode.LLM_UNAVAILABLE: (
-        "[CẢNH BÁO: LLM tạm thời không khả dụng — vui lòng kiểm tra GEMINI_API_KEY hoặc kết nối Gemini API. "
+        "[CẢNH BÁO: LLM tạm thời không khả dụng — vui lòng kiểm tra cấu hình LLM_API_KEY / GEMINI_API_KEY hoặc kết nối tới provider. "
         "Các khung giờ đề xuất bên dưới chỉ được tính bởi bộ giải quy tắc cứng (Change Freeze / N+1), "
         "KHÔNG phải phân tích hoặc suy luận từ LLM.]"
     ),
@@ -62,6 +60,7 @@ class SchedulingSynthesizerLLM(Protocol):
 
 SCHEDULING_SYNTHESIS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "required": ["rationale", "checklist_draft"],
     "properties": {
         "rationale": {"type": "string"},
@@ -69,7 +68,8 @@ SCHEDULING_SYNTHESIS_JSON_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["title"],
+                "additionalProperties": False,
+                "required": ["title", "runbook_ref"],
                 "properties": {
                     "title": {"type": "string"},
                     "runbook_ref": {"type": ["string", "null"]},
@@ -114,70 +114,6 @@ class LLMClientSchedulingAdapter:
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
             raise ValueError("LLM returned non-object JSON")
-        return parsed
-
-
-class GeminiSchedulingLLMProvider:
-    """Gemini JSON REST synthesizer for scheduling rationale & checklist (never logs API key)."""
-
-    def __init__(
-        self,
-        api_key: str,
-        *,
-        model: str = "gemini-2.5-flash",
-        timeout_s: float = 15.0,
-    ) -> None:
-        if not api_key or not api_key.strip():
-            raise ValueError("Gemini API key is required")
-        self._api_key = api_key.strip()
-        self.model = model
-        self.timeout_s = timeout_s
-
-    def synthesize_scheduling(self, prompt_payload: dict[str, Any]) -> dict[str, Any]:
-        prompt = (
-            "You are a Data Center Maintenance Scheduling assistant. "
-            "Synthesize ONLY from the verified solver slots and RAG runbook citations below. "
-            "Never invent times, asset IDs, or runbooks. "
-            'Return strict JSON: {"rationale": str, "checklist_draft": [{"title": str, "runbook_ref": str|null}]}.\n\n'
-            f"VERIFIED_SCHEDULING_CONTEXT:\n{json.dumps(prompt_payload, ensure_ascii=False)}"
-        )
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent"
-        )
-        body = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-            },
-        }).encode("utf-8")
-        http_req = Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": self._api_key,
-            },
-            method="POST",
-        )
-        try:
-            with urlopen(http_req, timeout=self.timeout_s) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode("utf-8"))
-        except HTTPError as exc:
-            raise RuntimeError(f"Gemini API HTTP {exc.code}") from None
-        except URLError as exc:
-            raise RuntimeError(f"Gemini API network error: {type(exc.reason).__name__}") from None
-
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini API returned zero candidates")
-        parts = candidates[0].get("content", {}).get("parts") or []
-        text = "".join(str(p.get("text", "")) for p in parts).strip()
-        text = _CODE_FENCE_RE.sub("", text).strip()
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            raise ValueError("Gemini API returned non-object JSON")
         return parsed
 
 

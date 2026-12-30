@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
 
+from ai_runtime.http_security import validate_callback_url
 from ai_runtime.llm import NoopLLMProvider, create_llm_client_from_env
 from ai_runtime.scheduling.agent import (
     post_scheduling_callback,
@@ -85,9 +86,10 @@ def _resolve_default_retriever(
     if not qdrant_url:
         return None
     try:
+        from knowledge.embedder import create_embedder_from_env
         from knowledge.retriever import KnowledgeRetriever
 
-        return KnowledgeRetriever(qdrant_url=qdrant_url)
+        return KnowledgeRetriever(qdrant_url=qdrant_url, embedder=create_embedder_from_env())
     except Exception as exc:
         logger.debug("Optional Qdrant retriever unavailable: %s", exc)
         return None
@@ -113,6 +115,11 @@ def create_scheduling_router(
         active_retriever = _resolve_default_retriever(retriever)
         active_llm = _resolve_default_llm(llm)
         callback_url = req.callback_url.strip() if req.callback_url else None
+        if callback_url:
+            try:
+                callback_url = validate_callback_url(callback_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
 
         if callback_url and not sync:
             def _bg() -> None:
@@ -182,6 +189,11 @@ def create_scheduling_router(
         active_retriever = _resolve_default_retriever(retriever)
         active_llm = _resolve_default_llm(llm)
         callback_url = req.callback_url.strip() if req.callback_url else None
+        if callback_url:
+            try:
+                callback_url = validate_callback_url(callback_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
 
         if callback_url and not sync:
             def _bg() -> None:

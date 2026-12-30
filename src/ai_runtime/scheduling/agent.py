@@ -7,7 +7,11 @@ import os
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
+
+from ai_runtime.http_security import NoRedirectHandler
+
+_STDLIB_URLOPEN = urlopen
 
 from ai_runtime.scheduling.consolidator import (
     ConsolidationConfig,
@@ -204,11 +208,13 @@ def post_scheduling_callback(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = payload.model_dump_json().encode("utf-8")
+    opener = build_opener(NoRedirectHandler())
 
     for attempt in (1, 2):
         cb_req = Request(url, data=body, headers=headers, method="POST")
         try:
-            with urlopen(cb_req, timeout=timeout_s) as resp:  # noqa: S310
+            open_fn = opener.open if urlopen is _STDLIB_URLOPEN else urlopen
+            with open_fn(cb_req, timeout=timeout_s) as resp:  # noqa: S310
                 logger.info(
                     "Scheduling callback delivered proposal=%s status=%s",
                     payload.proposal_id,
@@ -217,6 +223,7 @@ def post_scheduling_callback(
                 return
         except HTTPError as exc:
             detail = exc.read(300).decode("utf-8", errors="replace")
+            exc.close()
             if exc.code >= 500 and attempt == 1:
                 logger.warning(
                     "Scheduling callback transient HTTP %s for %s; retrying",

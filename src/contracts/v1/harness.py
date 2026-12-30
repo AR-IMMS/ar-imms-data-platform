@@ -26,6 +26,7 @@ class ToolPolicyV1(BaseModel):
 
     access_mode: Literal["read_only"] = "read_only"
     required_permissions: list[str] = Field(default_factory=list)
+    requires_asset_scope: bool = False
     max_calls_per_run: int = Field(default=6, ge=1, le=20)
     timeout_s: float = Field(default=15.0, gt=0.0, le=60.0)
     max_output_chars: int = Field(default=8_000, ge=500, le=64_000)

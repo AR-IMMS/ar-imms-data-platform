@@ -271,3 +271,68 @@ def test_gemini_provider_preserves_thought_signature_in_tool_turns(
     assert sent_fc_part["thoughtSignature"] == "sig-xyz-987"
     assert sent_fc_part["functionCall"]["id"] == "call_abc123"
     assert sent_fc_part["functionCall"]["name"] == "search_knowledge"
+
+
+def test_to_gemini_schema_handles_nested_additional_properties_and_nullable_types() -> None:
+    from ai_runtime.llm import _to_gemini_schema
+    from ai_runtime.scheduling.synthesizer import SCHEDULING_SYNTHESIS_JSON_SCHEMA
+
+    converted = _to_gemini_schema(SCHEDULING_SYNTHESIS_JSON_SCHEMA)
+    assert "additionalProperties" not in converted
+    item_schema = converted["properties"]["checklist_draft"]["items"]
+    assert "additionalProperties" not in item_schema
+    assert item_schema["properties"]["runbook_ref"] == {"type": "string", "nullable": True}
+    assert item_schema["required"] == ["title", "runbook_ref"]
+
+
+def test_gemini_and_anthropic_coalesce_consecutive_tool_messages() -> None:
+    msgs = [
+        LLMMessage(role="user", content="check host"),
+        LLMMessage(
+            role="tool",
+            name="list_node_incidents",
+            tool_call_id="fc_1",
+            content='{"incidents":[]}',
+        ),
+        LLMMessage(
+            role="tool",
+            name="get_asset_topology",
+            tool_call_id="fc_2",
+            content='{"asset_ref":"asset:1"}',
+        ),
+    ]
+
+    _, gem_contents = GeminiLLMProvider._encode_messages(msgs)
+    assert len(gem_contents) == 2
+    assert gem_contents[1]["role"] == "user"
+    assert len(gem_contents[1]["parts"]) == 2
+    assert gem_contents[1]["parts"][0]["functionResponse"]["id"] == "fc_1"
+    assert gem_contents[1]["parts"][1]["functionResponse"]["id"] == "fc_2"
+
+    _, ant_contents = AnthropicLLMProvider._encode_messages(msgs)
+    assert len(ant_contents) == 2
+    assert ant_contents[1]["role"] == "user"
+    assert len(ant_contents[1]["content"]) == 2
+    assert ant_contents[1]["content"][0]["tool_use_id"] == "fc_1"
+    assert ant_contents[1]["content"][1]["tool_use_id"] == "fc_2"
+
+
+def test_gemini_parse_response_filters_thought_parts() -> None:
+    provider = GeminiLLMProvider(api_key="gem-secret-key", model="gemini-2.5-flash")
+    resp = provider._parse_response(
+        {
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "internal chain of thought"},
+                        {"text": '{"rationale":"ok","checklist_draft":[]}'},
+                    ]
+                },
+            }],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 5},
+        },
+        latency_ms=10,
+    )
+    assert resp.content == '{"rationale":"ok","checklist_draft":[]}'
+    assert "internal chain of thought" not in resp.content

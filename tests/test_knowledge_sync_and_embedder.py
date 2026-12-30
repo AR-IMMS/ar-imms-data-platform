@@ -130,6 +130,14 @@ def test_pluggable_embedder_adapters_and_fallback(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(RuntimeError, match="EMBEDDER_ALLOW_HASH_FALLBACK=false"):
         create_embedder(EmbedderConfigV1(provider="fastembed_local"))
 
+    # Missing API key for gemini_api falls back when allowed, fails closed when disabled.
+    monkeypatch.setenv("EMBEDDER_ALLOW_HASH_FALLBACK", "true")
+    gem_fallback = create_embedder(EmbedderConfigV1(provider="gemini_api", api_key=""))
+    assert isinstance(gem_fallback, LocalHybridEmbedder)
+    monkeypatch.setenv("EMBEDDER_ALLOW_HASH_FALLBACK", "false")
+    with pytest.raises(ValueError, match="api_key is required"):
+        create_embedder(EmbedderConfigV1(provider="gemini_api", api_key=""))
+
 
 def test_drift_store_and_prometheus_export() -> None:
     client = QdrantClient(":memory:")

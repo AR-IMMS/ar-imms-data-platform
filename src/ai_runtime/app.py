@@ -8,12 +8,10 @@ background NATS feedback flywheel worker, launch via ``snapshot_builder.server:a
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import logging
 import math
 import os
-import posixpath
 import re
 import time
 from collections.abc import Callable
@@ -21,8 +19,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 _STDLIB_URLOPEN = urlopen
 
@@ -33,6 +30,11 @@ from ai_runtime.harness import (
     SreAgentHarness,
     ToolRegistry,
     build_default_sre_tool_registry,
+)
+from ai_runtime.http_security import (
+    NoRedirectHandler as _NoRedirectHandler,
+    normalized_origin_and_path as _normalized_origin_and_path,
+    validate_callback_url,
 )
 from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
@@ -78,77 +80,11 @@ def _verify_dispatch_token(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid bearer dispatch token")
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        req: Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> Request | None:
-        raise HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
-
-
-def _normalized_origin_and_path(url: str) -> tuple[tuple[str, str, int], str] | None:
-    try:
-        parsed = urlparse(url)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in {"http", "https"} or not parsed.hostname:
-            return None
-        if parsed.username is not None or parsed.password is not None:
-            return None
-        raw_port = parsed.port
-    except ValueError:
-        return None
-    if raw_port is None:
-        port = 443 if scheme == "https" else 80
-    elif 1 <= raw_port <= 65535:
-        port = raw_port
-    else:
-        return None
-    host = parsed.hostname.lower()
-    try:
-        host = str(ipaddress.ip_address(host))
-    except ValueError:
-        pass
-    path = parsed.path or "/"
-    return (scheme, host, port), path
-
-
 def _validate_callback_url(url: str) -> str:
-    parsed = _normalized_origin_and_path(url)
-    if parsed is None:
-        raise HTTPException(status_code=400, detail="Invalid callback URL scheme, host, port, or userinfo")
-    origin, path = parsed
-    allowed_base = os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
-    if not allowed_base:
-        allow_dev = os.environ.get("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }
-        if allow_dev:
-            return url
-        raise HTTPException(
-            status_code=400,
-            detail="CORE_CALLBACK_BASE_URL is required to validate callback URLs (fail-closed)",
-        )
-    allowed_parsed = _normalized_origin_and_path(allowed_base)
-    if allowed_parsed is None:
-        raise HTTPException(status_code=400, detail="CORE_CALLBACK_BASE_URL is invalid")
-    allowed_origin, allowed_path = allowed_parsed
-    if origin != allowed_origin:
-        raise HTTPException(status_code=400, detail="Callback URL origin not allowed")
-    prefix = allowed_path.rstrip("/")
-    if prefix:
-        norm_path = posixpath.normpath(unquote(path))
-        if not norm_path.startswith("/"):
-            norm_path = "/" + norm_path
-        if not (norm_path == prefix or norm_path.startswith(prefix + "/")):
-            raise HTTPException(status_code=400, detail="Callback URL path prefix not allowed")
-    return url
+    try:
+        return validate_callback_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 def _resolve_callback_url(req: InvestigationRequestV1) -> str | None:
@@ -525,7 +461,8 @@ def _execute_and_build(
     llm: LLMClientPort | None,
 ) -> tuple[IncidentBriefV1, str, int]:
     active_retriever = retriever or KnowledgeRetriever(
-        qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333")
+        qdrant_url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+        embedder=create_embedder_from_env(),
     )
     active_llm = llm if llm is not None else create_llm_client_from_env()
 

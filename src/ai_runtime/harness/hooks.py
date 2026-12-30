@@ -35,6 +35,11 @@ def redact_secrets(value: Any) -> Any:
     return value
 
 
+_CANONICAL_REF_PREFIXES = ("asset:", "rack:", "room:", "site:", "workload:")
+_DEFERRED_SCOPE_TOOLS = frozenset({"get_incident_detail", "run_deterministic_rca"})
+_FRIENDLY_NAME_SCOPE_TOOLS = frozenset({"list_node_incidents", "get_asset_topology"})
+
+
 class PreToolHook:
     """Validates tool permissions, read-only mode, call caps, asset scope, and deadline."""
 
@@ -80,7 +85,27 @@ class PreToolHook:
             multi = arguments.get("asset_refs")
             if isinstance(multi, list):
                 requested.extend(str(a).strip() for a in multi if str(a).strip())
-            denied = [ref for ref in requested if ref not in allowed_set]
+
+            if (
+                policy.requires_asset_scope
+                and tool_name not in _DEFERRED_SCOPE_TOOLS
+                and not requested
+            ):
+                return (
+                    False,
+                    "POLICY_DENIED",
+                    f"Scoped tool '{tool_name}' requires an explicit asset_ref/asset_refs when allowed_asset_refs is restricted.",
+                )
+
+            # Defer non-canonical friendly names only for tools that resolve canonical
+            # refs via core-backend and re-check allowed_asset_refs after resolution.
+            if tool_name in _FRIENDLY_NAME_SCOPE_TOOLS:
+                refs_to_check = [
+                    ref for ref in requested if ref.startswith(_CANONICAL_REF_PREFIXES)
+                ]
+            else:
+                refs_to_check = requested
+            denied = [ref for ref in refs_to_check if ref not in allowed_set]
             if denied:
                 return (
                     False,

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ai_runtime.harness.core_client import CoreBackendReadOnlyClient
+from ai_runtime.harness.core_client import (
+    CoreBackendReadOnlyClient,
+    _unwrap_data,
+)
 from ai_runtime.harness.hooks import PostToolHook, PreToolHook
 from contracts.common import EvidenceRef
 from contracts.v1 import (
@@ -138,6 +143,109 @@ class ToolRegistry:
         return self._post_hook.process(result, entry.policy)
 
 
+_CANONICAL_PREFIXES = ("asset:", "rack:", "room:", "site:", "workload:")
+
+
+def _resolve_canonical_asset(
+    core_client: CoreBackendReadOnlyClient,
+    raw_ref: str,
+) -> tuple[str | None, str | None]:
+    """Resolve canonical ``<kind>:<id>`` or human node name (e.g. ``Chennie``).
+
+    Propagates upstream HTTP/network/timeout errors so the harness records
+    ``UPSTREAM_ERROR`` instead of silently returning empty results.
+    """
+    ref = raw_ref.strip()
+    if not ref:
+        return None, None
+    if ref.startswith(_CANONICAL_PREFIXES):
+        return ref, ref.split(":", 1)[1]
+
+    search_term = ref.split(":", 1)[1].strip() if ref.startswith("node:") else ref
+    if not hasattr(core_client, "search_assets"):
+        return ref, search_term
+
+    matches = core_client.search_assets(search_term, limit=5)
+    if not matches:
+        return None, None
+
+    if len(matches) == 1:
+        chosen = matches[0]
+    else:
+        target_lower = search_term.lower()
+        exact_matches = [
+            m
+            for m in matches
+            if any(
+                str(m.get(k) or "").strip().lower() == target_lower
+                for k in ("id", "node_id", "host_name", "hostname", "display_name", "name")
+            )
+        ]
+        if len(exact_matches) == 1:
+            chosen = exact_matches[0]
+        else:
+            candidates = [
+                str(m.get("asset_ref") or m.get("name") or m.get("id") or "?")
+                for m in matches[:5]
+            ]
+            raise ValueError(
+                f"Ambiguous asset reference '{raw_ref}': matched multiple assets {candidates}."
+            )
+
+    asset_id = str(chosen.get("id") or "").strip()
+    asset_ref = str(chosen.get("asset_ref") or (f"asset:{asset_id}" if asset_id else "")).strip()
+    return (asset_ref or None), (asset_id or None)
+
+
+def _deny_asset_scope(tool_name: str, refs: list[str]) -> ToolResultV1:
+    return ToolResultV1(
+        call_id="",
+        tool_name=tool_name,
+        ok=False,
+        error_code="POLICY_DENIED",
+        error_message=f"Asset scope violation for '{tool_name}': {refs} not in allowed_asset_refs.",
+    )
+
+
+def _check_single_asset_scope(
+    canonical_ref: str | None,
+    ctx: ToolContextV1,
+    tool_name: str,
+) -> ToolResultV1 | None:
+    if ctx.allowed_asset_refs is None:
+        return None
+    allowed_set = set(ctx.allowed_asset_refs)
+    if not canonical_ref or canonical_ref not in allowed_set:
+        return _deny_asset_scope(tool_name, [canonical_ref or "<unresolved>"])
+    return None
+
+
+def _extract_incident_asset_refs(incident_data: Any) -> list[str]:
+    if not isinstance(incident_data, dict):
+        return []
+    refs: list[str] = []
+    root = incident_data.get("root_asset_ref")
+    if isinstance(root, str) and root.strip():
+        refs.append(root.strip())
+    for key in ("asset_refs", "affected_asset_refs"):
+        vals = incident_data.get(key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip() and item.strip() not in refs:
+                    refs.append(item.strip())
+    return refs
+
+
+def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def build_default_sre_tool_registry(
     *,
     core_client: CoreBackendReadOnlyClient | None = None,
@@ -151,7 +259,7 @@ def build_default_sre_tool_registry(
     reg = ToolRegistry()
 
     def _list_node_incidents(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
-        asset_ref = str(args.get("asset_ref") or "").strip() or None
+        raw_asset_ref = str(args.get("asset_ref") or "").strip() or None
         days = max(1, min(365, int(args.get("days") or ctx.default_lookback_days)))
         status = str(args.get("status") or "").strip() or None
         if core_client is None:
@@ -162,22 +270,62 @@ def build_default_sre_tool_registry(
                 error_code="NO_DATA",
                 error_message="core-backend client is not configured.",
             )
-        data = core_client.list_incidents(asset_ref=asset_ref, status=status, page_size=25)
+        from_iso = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        resolved_ref: str | None = raw_asset_ref
+        search_term: str | None = None
+        if raw_asset_ref:
+            found_ref, _ = _resolve_canonical_asset(core_client, raw_asset_ref)
+            if found_ref is not None:
+                denied = _check_single_asset_scope(found_ref, ctx, "list_node_incidents")
+                if denied is not None:
+                    return denied
+                resolved_ref = found_ref
+            else:
+                if ctx.allowed_asset_refs is not None:
+                    return _deny_asset_scope("list_node_incidents", [raw_asset_ref])
+                resolved_ref = None
+                search_term = (
+                    raw_asset_ref.split(":", 1)[1].strip()
+                    if raw_asset_ref.startswith("node:")
+                    else raw_asset_ref
+                )
+        elif ctx.allowed_asset_refs is not None:
+            return _deny_asset_scope("list_node_incidents", ["<missing>"])
+
+        kwargs: dict[str, Any] = {
+            "asset_ref": resolved_ref,
+            "status": status,
+            "page_size": 25,
+        }
+        if _supports_kwarg(core_client.list_incidents, "from_iso"):
+            kwargs["from_iso"] = from_iso
+        if search_term and _supports_kwarg(core_client.list_incidents, "search"):
+            kwargs["search"] = search_term
+
+        data = core_client.list_incidents(**kwargs)
         items = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else []
         return ToolResultV1(
             call_id="",
             tool_name="list_node_incidents",
             ok=True,
-            data={"asset_ref": asset_ref, "days": days, "incidents": items},
+            data={
+                "requested_asset_ref": raw_asset_ref,
+                "asset_ref": resolved_ref,
+                "days": days,
+                "from": from_iso,
+                "incidents": items,
+            },
             evidence_refs=[
                 EvidenceRef(
                     source="core_api",
-                    query_ref=f"GET /api/v1/incidents?asset_ref={asset_ref or '*'}&days={days}",
+                    query_ref=f"GET /api/v1/internal/sre/incidents?asset_ref={resolved_ref or '*'}&from={from_iso}",
                 )
             ],
         )
 
-    def _get_incident_detail(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
+    def _get_incident_detail(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
         incident_id = str(args.get("incident_id") or "").strip()
         if not incident_id:
             raise ValueError("incident_id is required")
@@ -186,28 +334,58 @@ def build_default_sre_tool_registry(
                 call_id="", tool_name="get_incident_detail", ok=False,
                 error_code="NO_DATA", error_message="core-backend client is not configured.",
             )
-        data = core_client.get_incident(incident_id)
+        data = _unwrap_data(core_client.get_incident(incident_id))
+        if ctx.allowed_asset_refs is not None:
+            allowed_set = set(ctx.allowed_asset_refs)
+            inc_refs = _extract_incident_asset_refs(data)
+            if not inc_refs or not any(ref in allowed_set for ref in inc_refs):
+                return _deny_asset_scope("get_incident_detail", inc_refs or [incident_id])
         return ToolResultV1(
             call_id="", tool_name="get_incident_detail", ok=True, data=data,
-            evidence_refs=[EvidenceRef(source="core_api", query_ref=f"GET /api/v1/incidents/{incident_id}")],
+            evidence_refs=[
+                EvidenceRef(
+                    source="core_api",
+                    query_ref=f"GET /api/v1/internal/sre/incidents/{incident_id}",
+                )
+            ],
         )
 
-    def _get_asset_topology(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
-        asset_ref = str(args.get("asset_ref") or "").strip()
-        if not asset_ref:
+    def _get_asset_topology(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
+        raw_ref = str(args.get("asset_ref") or "").strip()
+        if not raw_ref:
             raise ValueError("asset_ref is required")
         if core_client is None:
             return ToolResultV1(
                 call_id="", tool_name="get_asset_topology", ok=False,
                 error_code="NO_DATA", error_message="core-backend client is not configured.",
             )
-        asset_id = asset_ref.split(":", 1)[-1]
-        asset = core_client.get_asset(asset_id)
-        blast = core_client.get_blast_radius(asset_ref, depth=2)
+        canonical_ref, asset_id = _resolve_canonical_asset(core_client, raw_ref)
+        if not canonical_ref or not asset_id:
+            return ToolResultV1(
+                call_id="",
+                tool_name="get_asset_topology",
+                ok=False,
+                error_code="NO_DATA",
+                error_message=f"Asset '{raw_ref}' was not found in core-backend.",
+            )
+        denied = _check_single_asset_scope(canonical_ref, ctx, "get_asset_topology")
+        if denied is not None:
+            return denied
+        asset = (
+            _unwrap_data(core_client.get_asset(asset_id))
+            if canonical_ref.startswith("asset:")
+            else None
+        )
+        blast = _unwrap_data(core_client.get_blast_radius(canonical_ref, depth=2))
         return ToolResultV1(
             call_id="", tool_name="get_asset_topology", ok=True,
-            data={"asset": asset, "blast_radius": blast},
-            evidence_refs=[EvidenceRef(source="core_api", query_ref=f"GET /api/v1/asset-graph/blast-radius?asset_ref={asset_ref}")],
+            data={"asset_ref": canonical_ref, "asset": asset, "blast_radius": blast},
+            evidence_refs=[
+                EvidenceRef(
+                    source="core_api",
+                    query_ref=f"GET /api/v1/internal/sre/asset-graph/blast-radius?asset_ref={canonical_ref}&depth=2",
+                )
+            ],
         )
 
     def _query_metrics_catalog(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
@@ -298,7 +476,7 @@ def build_default_sre_tool_registry(
 
     reg.register(
         name="list_node_incidents",
-        description="List historical incidents for an asset_ref over the past N days.",
+        description="List historical incidents over the past N days. Accepts canonical asset:<id> or a human node/asset name (e.g. 'Chennie').",
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -308,7 +486,10 @@ def build_default_sre_tool_registry(
             },
         },
         handler=_list_node_incidents,
-        policy=ToolPolicyV1(required_permissions=["incident:read"]),
+        policy=ToolPolicyV1(
+            required_permissions=["incident:read"],
+            requires_asset_scope=True,
+        ),
     )
     reg.register(
         name="get_incident_detail",
@@ -319,18 +500,24 @@ def build_default_sre_tool_registry(
             "properties": {"incident_id": {"type": "string"}},
         },
         handler=_get_incident_detail,
-        policy=ToolPolicyV1(required_permissions=["incident:read"]),
+        policy=ToolPolicyV1(
+            required_permissions=["incident:read"],
+            requires_asset_scope=True,
+        ),
     )
     reg.register(
         name="get_asset_topology",
-        description="Fetch asset details, discovered stacks, and blast-radius dependency graph.",
+        description="Fetch asset details, discovered stacks, and blast-radius dependency graph. Accepts canonical asset:<id> or a human node/asset name (e.g. 'Chennie').",
         parameters_json_schema={
             "type": "object",
             "required": ["asset_ref"],
             "properties": {"asset_ref": {"type": "string"}},
         },
         handler=_get_asset_topology,
-        policy=ToolPolicyV1(required_permissions=["asset:read"]),
+        policy=ToolPolicyV1(
+            required_permissions=["asset:read"],
+            requires_asset_scope=True,
+        ),
     )
     reg.register(
         name="query_metrics_catalog",
@@ -344,7 +531,10 @@ def build_default_sre_tool_registry(
             },
         },
         handler=_query_metrics_catalog,
-        policy=ToolPolicyV1(required_permissions=["monitoring:read"]),
+        policy=ToolPolicyV1(
+            required_permissions=["monitoring:read"],
+            requires_asset_scope=True,
+        ),
     )
     reg.register(
         name="query_loki_logs",
@@ -360,7 +550,10 @@ def build_default_sre_tool_registry(
             },
         },
         handler=_query_loki_logs,
-        policy=ToolPolicyV1(required_permissions=["monitoring:read"]),
+        policy=ToolPolicyV1(
+            required_permissions=["monitoring:read"],
+            requires_asset_scope=True,
+        ),
     )
     reg.register(
         name="query_tempo_traces",
@@ -393,15 +586,19 @@ def build_default_sre_tool_registry(
         },
         handler=_search_knowledge,
     )
-    reg.register(
-        name="run_deterministic_rca",
-        description="Execute the 6-block arimms_dp deterministic anomaly & PageRank RCA pipeline for an incident.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["incident_id"],
-            "properties": {"incident_id": {"type": "string"}},
-        },
-        handler=_run_deterministic_rca,
-        policy=ToolPolicyV1(required_permissions=["incident:read"]),
-    )
+    if rca_fn is not None:
+        reg.register(
+            name="run_deterministic_rca",
+            description="Execute the 6-block arimms_dp deterministic anomaly & PageRank RCA pipeline for an incident.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["incident_id"],
+                "properties": {"incident_id": {"type": "string"}},
+            },
+            handler=_run_deterministic_rca,
+            policy=ToolPolicyV1(
+                required_permissions=["incident:read"],
+                requires_asset_scope=True,
+            ),
+        )
     return reg

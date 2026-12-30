@@ -201,6 +201,7 @@ def test_router_auth_and_async_202_callbacks(monkeypatch):
     assert r_503.status_code == 503
 
     monkeypatch.setenv("SCHEDULING_AGENT_TOKEN", "sched-secret")
+    monkeypatch.delenv("CORE_CALLBACK_BASE_URL", raising=False)
     r_401 = client.post(
         "/v1/scheduling/propose",
         headers={"Authorization": "Bearer wrong"},
@@ -208,7 +209,24 @@ def test_router_auth_and_async_202_callbacks(monkeypatch):
     )
     assert r_401.status_code == 401
 
-    # Async 202 for /propose
+    # Fail-closed 400 when callback_url is provided without CORE_CALLBACK_BASE_URL
+    r_cb_unset = client.post(
+        "/v1/scheduling/propose",
+        headers={"Authorization": "Bearer sched-secret"},
+        json=_sample_request_dict(callback_url="http://core:3000/api/v1/scheduling/proposals/callback"),
+    )
+    assert r_cb_unset.status_code == 400
+
+    # Fail-closed 400 when callback_url origin mismatches CORE_CALLBACK_BASE_URL
+    monkeypatch.setenv("CORE_CALLBACK_BASE_URL", "http://core:3000")
+    r_cb_evil = client.post(
+        "/v1/scheduling/propose",
+        headers={"Authorization": "Bearer sched-secret"},
+        json=_sample_request_dict(callback_url="http://evil.example/cb"),
+    )
+    assert r_cb_evil.status_code == 400
+
+    # Async 202 for /propose with allowed callback origin
     r_propose = client.post(
         "/v1/scheduling/propose",
         headers={"Authorization": "Bearer sched-secret"},
@@ -280,6 +298,25 @@ def test_router_auth_and_async_202_callbacks(monkeypatch):
     assert p["target_asset_refs"] == ["asset:node-01"]
     assert p["fallback_reason_code"] == "LLM_NOT_CONFIGURED"
 
+    # Fail-closed 400 on /scan when callback_url origin mismatches
+    r_scan_evil = client.post(
+        "/v1/scheduling/scan",
+        headers={"Authorization": "Bearer sched-secret"},
+        json={**scan_payload, "callback_url": "http://evil.example/scan-cb"},
+    )
+    assert r_scan_evil.status_code == 400
+
+
+def test_post_scheduling_callback_blocks_redirects() -> None:
+    from urllib.request import Request
+
+    from ai_runtime.http_security import NoRedirectHandler
+
+    handler = NoRedirectHandler()
+    req = Request("http://core:3000/cb", method="POST")
+    with pytest.raises(Exception, match="Redirect blocked"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/steal")
+
 
 def test_resolve_default_llm_supports_flexible_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     from ai_runtime.llm import GeminiLLMProvider, OpenAICompatibleLLMProvider
@@ -310,3 +347,23 @@ def test_resolve_default_llm_supports_flexible_providers(monkeypatch: pytest.Mon
     assert isinstance(gem, LLMClientSchedulingAdapter)
     assert isinstance(gem._llm, GeminiLLMProvider)
     assert gem._llm.model_name == "gemini-2.5-flash"
+
+
+def test_resolve_default_retriever_passes_configured_embedder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_runtime.scheduling.router import _resolve_default_retriever
+
+    captured: dict[str, Any] = {}
+    sentinel_embedder = object()
+
+    class _FakeRetriever:
+        def __init__(self, *, qdrant_url: str, embedder: Any = None) -> None:
+            captured["qdrant_url"] = qdrant_url
+            captured["embedder"] = embedder
+
+    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setattr("knowledge.embedder.create_embedder_from_env", lambda: sentinel_embedder)
+    monkeypatch.setattr("knowledge.retriever.KnowledgeRetriever", _FakeRetriever)
+
+    result = _resolve_default_retriever(None)
+    assert isinstance(result, _FakeRetriever)
+    assert captured == {"qdrant_url": "http://qdrant:6333", "embedder": sentinel_embedder}

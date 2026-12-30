@@ -11,11 +11,27 @@ import re
 from collections import Counter
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from contracts.v1 import EmbedderConfigV1
 
 logger = logging.getLogger(__name__)
+_STDLIB_URLOPEN = urlopen
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Local redirect blocker (kept inside ``knowledge`` to honor import-linter boundaries)."""
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        raise HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
 
 _TOKEN_RE = re.compile(r"[a-z0-9_.:/-]+")
 _STOPWORDS = frozenset({
@@ -171,9 +187,13 @@ class OpenAIEmbedderProvider:
             method="POST",
         )
         try:
-            with urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+            open_fn = (
+                build_opener(_NoRedirectHandler()).open if urlopen is _STDLIB_URLOPEN else urlopen
+            )
+            with open_fn(req, timeout=self.timeout_s) as resp:  # noqa: S310
                 data = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
+            exc.close()
             raise RuntimeError(f"openai_api embeddings HTTP {exc.code}") from None
         except URLError as exc:
             raise RuntimeError(f"openai_api embeddings error: {type(exc.reason).__name__}") from None
@@ -227,9 +247,13 @@ class GeminiEmbedderProvider:
             method="POST",
         )
         try:
-            with urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+            open_fn = (
+                build_opener(_NoRedirectHandler()).open if urlopen is _STDLIB_URLOPEN else urlopen
+            )
+            with open_fn(req, timeout=self.timeout_s) as resp:  # noqa: S310
                 data = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
+            exc.close()
             raise RuntimeError(f"gemini_api embeddings HTTP {exc.code}") from None
         except URLError as exc:
             raise RuntimeError(f"gemini_api embeddings error: {type(exc.reason).__name__}") from None
@@ -283,21 +307,41 @@ def create_embedder(
             )
             return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     if config.provider == "openai_api":
-        return OpenAIEmbedderProvider(
-            base_url=config.api_base_url or "https://api.openai.com/v1",
-            api_key=config.api_key,
-            model_name=config.model_name,
-            sparse_buckets=config.sparse_buckets,
-            timeout_s=config.timeout_s,
-        )
+        try:
+            return OpenAIEmbedderProvider(
+                base_url=config.api_base_url or "https://api.openai.com/v1",
+                api_key=config.api_key,
+                model_name=config.model_name,
+                sparse_buckets=config.sparse_buckets,
+                timeout_s=config.timeout_s,
+            )
+        except Exception as exc:
+            if not allow_hash_fallback:
+                raise
+            logger.warning(
+                "openai_api embedder init failed (%s: %s); falling back to LocalHybridEmbedder",
+                type(exc).__name__,
+                exc,
+            )
+            return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     if config.provider == "gemini_api":
-        return GeminiEmbedderProvider(
-            api_key=config.api_key or "",
-            model_name=config.model_name,
-            base_url=config.api_base_url or "https://generativelanguage.googleapis.com",
-            sparse_buckets=config.sparse_buckets,
-            timeout_s=config.timeout_s,
-        )
+        try:
+            return GeminiEmbedderProvider(
+                api_key=config.api_key or "",
+                model_name=config.model_name,
+                base_url=config.api_base_url or "https://generativelanguage.googleapis.com",
+                sparse_buckets=config.sparse_buckets,
+                timeout_s=config.timeout_s,
+            )
+        except Exception as exc:
+            if not allow_hash_fallback:
+                raise
+            logger.warning(
+                "gemini_api embedder init failed (%s: %s); falling back to LocalHybridEmbedder",
+                type(exc).__name__,
+                exc,
+            )
+            return LocalHybridEmbedder(sparse_buckets=config.sparse_buckets)
     raise ValueError(f"Unsupported embedder provider: {config.provider}")
 
 
