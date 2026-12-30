@@ -36,6 +36,7 @@ from ai_runtime.harness import (
 )
 from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
+from ai_runtime.scheduling import SchedulingSynthesizerLLM, create_scheduling_router
 from contracts.v1 import (
     ChatRequestV1,
     ChatResponseV1,
@@ -550,6 +551,7 @@ def create_app(
     snapshot_provider: SnapshotProviderPort | None = None,
     retriever: KnowledgeRetriever | None = None,
     llm: LLMClientPort | None = None,
+    scheduling_llm: SchedulingSynthesizerLLM | None = None,
     job_store: InvestigationJobStorePort | None = None,
     tool_registry: ToolRegistry | None = None,
     drift_store: DriftStorePort | None = None,
@@ -558,6 +560,9 @@ def create_app(
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
     service = FastAPI(title="AR-IMMS AI Runtime", version="0.2.0", lifespan=lifespan)
+    service.include_router(
+        create_scheduling_router(retriever=retriever, llm=scheduling_llm)
+    )
 
     def _resolve_retriever() -> KnowledgeRetriever:
         return retriever or KnowledgeRetriever(
