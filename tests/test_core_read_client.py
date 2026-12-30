@@ -137,3 +137,22 @@ def test_registry_resolves_human_node_name_and_forwards_from_iso() -> None:
 
     miss_res = reg.execute("c3", "get_asset_topology", {"asset_ref": "GhostNode"}, ctx, {})
     assert miss_res.ok is False and miss_res.error_code == "NO_DATA"
+
+
+def test_core_client_blocks_redirect_and_raises_typed_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from urllib.error import HTTPError
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float = 0) -> Any:
+            _ = timeout
+            raise HTTPError(req.full_url, 302, "Redirect blocked", {}, io.BytesIO(b""))
+
+    client = CoreBackendReadOnlyClient("http://core-backend:8080", service_token="tok-sre")
+    monkeypatch.setattr(client, "_opener", _FakeOpener())
+
+    with pytest.raises(core_client_mod.CoreBackendHTTPError) as exc_info:
+        client.get_incident("inc-1")
+    assert exc_info.value.status_code == 302

@@ -7,7 +7,21 @@ import os
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
+
+from ai_runtime.http_security import NoRedirectHandler
+
+_STDLIB_URLOPEN = urlopen
+
+
+class CoreBackendHTTPError(RuntimeError):
+    """Raised when ``core-backend`` returns a non-2xx HTTP status."""
+
+    def __init__(self, status_code: int, path: str, body_preview: str = "") -> None:
+        super().__init__(f"core-backend GET {path} HTTP {status_code}")
+        self.status_code = status_code
+        self.path = path
+        self.body_preview = body_preview
 
 
 def _unwrap_data(payload: Any) -> Any:
@@ -35,6 +49,7 @@ class CoreBackendReadOnlyClient:
             or os.environ.get("MONITORING_SRE_AGENT_TOKEN", "").strip()
         )
         self.timeout_s = timeout_s
+        self._opener = build_opener(NoRedirectHandler())
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -45,10 +60,13 @@ class CoreBackendReadOnlyClient:
             headers["Authorization"] = f"Bearer {self.service_token}"
         req = Request(url, headers=headers, method="GET")
         try:
-            with urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+            open_fn = self._opener.open if urlopen is _STDLIB_URLOPEN else urlopen
+            with open_fn(req, timeout=self.timeout_s) as resp:  # noqa: S310
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            raise RuntimeError(f"core-backend GET {path} HTTP {exc.code}") from None
+            preview = exc.read(300).decode("utf-8", errors="replace")
+            exc.close()
+            raise CoreBackendHTTPError(exc.code, path, preview) from None
         except URLError as exc:
             raise RuntimeError(
                 f"core-backend GET {path} error: {type(exc.reason).__name__}"
