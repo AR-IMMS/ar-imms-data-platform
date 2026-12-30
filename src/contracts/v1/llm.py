@@ -13,6 +13,7 @@ class LLMToolCall(BaseModel):
     call_id: str = Field(..., min_length=1)
     name: str = Field(..., min_length=1, max_length=64)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    thought_signature: str | None = Field(default=None)
 
 
 class LLMMessage(BaseModel):
