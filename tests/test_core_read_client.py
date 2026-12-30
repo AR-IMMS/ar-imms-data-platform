@@ -156,3 +156,98 @@ def test_core_client_blocks_redirect_and_raises_typed_http_error(
     with pytest.raises(core_client_mod.CoreBackendHTTPError) as exc_info:
         client.get_incident("inc-1")
     assert exc_info.value.status_code == 302
+
+
+def test_registry_asset_scope_enforcement_ambiguity_upstream_error_and_non_asset_ref() -> None:
+    calls: list[str] = []
+
+    class _FakeCore:
+        def search_assets(self, search: str, *, limit: int = 10) -> list[dict[str, Any]]:
+            _ = limit
+            if search.lower() == "allowed-node":
+                return [{"id": "u-1", "asset_ref": "asset:u-1", "name": "allowed-node"}]
+            if search.lower() == "other-node":
+                return [{"id": "u-2", "asset_ref": "asset:u-2", "name": "other-node"}]
+            if search.lower() == "dup":
+                return [
+                    {"id": "u-1", "asset_ref": "asset:u-1", "name": "dup-a"},
+                    {"id": "u-2", "asset_ref": "asset:u-2", "name": "dup-b"},
+                ]
+            if search.lower() == "boom":
+                raise core_client_mod.CoreBackendHTTPError(503, "/api/v1/internal/sre/assets")
+            return []
+
+        def list_incidents(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append(f"list_incidents:{kwargs.get('asset_ref')}")
+            return {"data": []}
+
+        def get_incident(self, incident_id: str) -> dict[str, Any]:
+            if incident_id == "inc-allowed":
+                return {"incident_id": incident_id, "root_asset_ref": "asset:u-1"}
+            return {"incident_id": incident_id, "root_asset_ref": "asset:u-9"}
+
+        def get_asset(self, asset_id: str) -> dict[str, Any]:
+            calls.append(f"get_asset:{asset_id}")
+            return {"id": asset_id}
+
+        def get_blast_radius(self, asset_ref: str, *, depth: int = 2) -> dict[str, Any]:
+            _ = depth
+            calls.append(f"get_blast_radius:{asset_ref}")
+            return {"root_asset_ref": asset_ref, "impacted": []}
+
+    reg = build_default_sre_tool_registry(core_client=_FakeCore())  # type: ignore[arg-type]
+    # run_deterministic_rca omitted when rca_fn is None
+    assert not reg.has("run_deterministic_rca")
+
+    scoped_ctx = ToolContextV1(
+        run_id="r-scoped",
+        actor_id="u1",
+        actor_role="OPERATOR",
+        allowed_asset_refs=["asset:u-1", "rack:rack-hcm-a01"],
+        allowed_permissions=["incident:read", "asset:read", "monitoring:read"],
+        deadline_ts=time.monotonic() + 30.0,
+    )
+
+    # Empty asset_ref bypass blocked
+    empty_res = reg.execute("c1", "list_node_incidents", {}, scoped_ctx, {})
+    assert empty_res.ok is False and empty_res.error_code == "POLICY_DENIED"
+
+    # Non-resolving scoped tools block friendly names immediately in PreToolHook
+    logs_deny = reg.execute("c1b", "query_loki_logs", {"asset_ref": "allowed-node"}, scoped_ctx, {})
+    assert logs_deny.ok is False and logs_deny.error_code == "POLICY_DENIED"
+    metrics_deny = reg.execute(
+        "c1c", "query_metrics_catalog", {"asset_refs": ["other-node"]}, scoped_ctx, {}
+    )
+    assert metrics_deny.ok is False and metrics_deny.error_code == "POLICY_DENIED"
+
+    # Friendly name inside allowed_asset_refs succeeds
+    ok_res = reg.execute("c2", "list_node_incidents", {"asset_ref": "allowed-node"}, scoped_ctx, {})
+    assert ok_res.ok is True and ok_res.data["asset_ref"] == "asset:u-1"
+
+    # Friendly name outside allowed_asset_refs denied AFTER resolution (no list_incidents call!)
+    deny_res = reg.execute("c3", "list_node_incidents", {"asset_ref": "other-node"}, scoped_ctx, {})
+    assert deny_res.ok is False and deny_res.error_code == "POLICY_DENIED"
+    assert "list_incidents:asset:u-2" not in calls
+
+    # get_incident_detail enforces scope on incident's asset refs
+    inc_ok = reg.execute("c4", "get_incident_detail", {"incident_id": "inc-allowed"}, scoped_ctx, {})
+    assert inc_ok.ok is True
+    inc_deny = reg.execute("c5", "get_incident_detail", {"incident_id": "inc-other"}, scoped_ctx, {})
+    assert inc_deny.ok is False and inc_deny.error_code == "POLICY_DENIED"
+
+    # Upstream 503 surfaces as UPSTREAM_ERROR (never swallowed)
+    err_res = reg.execute("c6", "list_node_incidents", {"asset_ref": "boom"}, scoped_ctx, {})
+    assert err_res.ok is False and err_res.error_code == "UPSTREAM_ERROR"
+
+    # Ambiguous lookup returns explicit error
+    amb_res = reg.execute("c7", "get_asset_topology", {"asset_ref": "dup"}, scoped_ctx, {})
+    assert amb_res.ok is False and amb_res.error_code == "INVALID_ARGS"
+    assert "Ambiguous" in (amb_res.error_message or "")
+
+    # Non-asset canonical ref skips get_asset and returns real blast_radius
+    rack_res = reg.execute("c8", "get_asset_topology", {"asset_ref": "rack:rack-hcm-a01"}, scoped_ctx, {})
+    assert rack_res.ok is True
+    assert rack_res.data["asset"] is None
+    assert rack_res.data["blast_radius"]["root_asset_ref"] == "rack:rack-hcm-a01"
+    assert "get_asset:rack-hcm-a01" not in calls
+    assert "get_blast_radius:rack:rack-hcm-a01" in calls
