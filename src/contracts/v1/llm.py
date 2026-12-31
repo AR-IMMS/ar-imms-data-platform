@@ -46,6 +46,7 @@ class LLMResponse(BaseModel):
     """Normalized LLM response across OpenAI-compatible, Anthropic, and Gemini."""
 
     content: str = ""
+    thinking: str = ""
     parsed_json: dict[str, Any] | None = None
     tool_calls: list[LLMToolCall] = Field(default_factory=list)
     finish_reason: Literal["stop", "tool_calls", "length", "error"] = "stop"
@@ -53,6 +54,15 @@ class LLMResponse(BaseModel):
     provider: str
     usage: LLMUsage = Field(default_factory=LLMUsage)
     latency_ms: int = Field(default=0, ge=0)
+
+
+class LLMStreamChunk(BaseModel):
+    """Normalized streaming chunk emitted by provider ``stream_with_tools`` adapters."""
+
+    kind: Literal["thinking_delta", "text_delta", "tool_call", "done"]
+    delta: str = ""
+    tool_call: LLMToolCall | None = None
+    response: LLMResponse | None = None
 
 
 class LLMProviderConfig(BaseModel):
