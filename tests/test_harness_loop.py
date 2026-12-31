@@ -243,3 +243,98 @@ def test_pre_tool_hook_denies_empty_permissions_and_runner_escapes_fence() -> No
     assert "<untrusted_data tool='fake'>" not in tag_msg
     assert r"\u003c /untrusted_data" in tag_msg
     assert r"\u003cuntrusted_data" in tag_msg
+
+
+def test_streaming_harness_emits_timeline_and_redacted_tool_cards() -> None:
+    from contracts.v1 import LLMStreamChunk
+
+    class _StreamingLLM:
+        provider_name = "stream-mock"
+        model_name = "sm-1"
+
+        def __init__(self) -> None:
+            self._turn = 0
+
+        def generate_structured(self, messages: list[LLMMessage], **kwargs: Any) -> LLMResponse:
+            raise NotImplementedError
+
+        def generate_with_tools(self, messages: list[LLMMessage], **kwargs: Any) -> LLMResponse:
+            raise AssertionError("Should use stream_with_tools when available")
+
+        def stream_with_tools(self, messages: list[LLMMessage], **kwargs: Any) -> Any:
+            self._turn += 1
+            if self._turn == 1:
+                yield LLMStreamChunk(kind="thinking_delta", delta="Cần kiểm tra sự cố node-a.")
+                tc = LLMToolCall(
+                    call_id="call-inc-1",
+                    name="list_node_incidents",
+                    arguments={"asset_ref": "node:node-a", "api_key": "secret-123"},
+                )
+                yield LLMStreamChunk(kind="tool_call", tool_call=tc)
+                yield LLMStreamChunk(
+                    kind="done",
+                    response=LLMResponse(
+                        thinking="Cần kiểm tra sự cố node-a.",
+                        tool_calls=[tc],
+                        finish_reason="tool_calls",
+                        model="sm-1",
+                        provider="stream-mock",
+                        usage=LLMUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    ),
+                )
+            else:
+                yield LLMStreamChunk(kind="text_delta", delta="Tìm thấy 2 sự cố ")
+                yield LLMStreamChunk(kind="text_delta", delta="trên node-a.")
+                yield LLMStreamChunk(
+                    kind="done",
+                    response=LLMResponse(
+                        content="Tìm thấy 2 sự cố trên node-a.",
+                        finish_reason="stop",
+                        model="sm-1",
+                        provider="stream-mock",
+                        usage=LLMUsage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+                    ),
+                )
+
+    reg = ToolRegistry()
+    reg.register(
+        name="list_node_incidents",
+        description="List incidents",
+        parameters_json_schema={"type": "object"},
+        handler=lambda args, ctx: ToolResultV1(
+            call_id="",
+            tool_name="list_node_incidents",
+            ok=True,
+            data={"incidents": [{"incident_id": "inc-1"}, {"incident_id": "inc-2"}]},
+            missing_metrics=["host.thermal.max_temp_c"],
+            evidence_refs=[EvidenceRef(source="core_api", query_ref="GET /api/v1/incidents")],
+        ),
+    )
+    events: list[HarnessEventV1] = []
+    resp = SreAgentHarness(reg, llm=_StreamingLLM()).run_chat(
+        ChatRequestV1(run_id="run-s1", session_id="sess-s1", message="node:node-a có incident gì?"),
+        on_event=events.append,
+    )
+    assert resp.status == "ok"
+    assert resp.answer == "Tìm thấy 2 sự cố trên node-a."
+    assert resp.usage.total_tokens == 45
+
+    names = [e.event for e in events]
+    assert names[0] == "run_start"
+    assert "thinking.delta" in names
+    assert "tool_start" in names
+    assert "tool_end" in names
+    assert "answer.delta" in names
+    assert names[-1] == "run_end"
+    assert names.index("thinking.delta") < names.index("tool_start") < names.index("tool_end") < names.index("answer.delta")
+
+    t_start = next(e for e in events if e.event == "tool_start")
+    t_end = next(e for e in events if e.event == "tool_end")
+    assert t_start.payload["call_id"] == "call-inc-1"
+    assert t_start.payload["args_preview"]["asset_ref"] == "node:node-a"
+    assert "secret-123" not in str(t_start.payload["args_preview"])
+    assert t_end.payload["call_id"] == "call-inc-1"
+    assert t_end.payload["ok"] is True
+    assert "Tìm thấy 2 sự cố" in t_end.payload["result_summary"]
+    assert "host.thermal.max_temp_c" in t_end.payload["result_summary"]
+    assert isinstance(t_end.payload["duration_ms"], int)

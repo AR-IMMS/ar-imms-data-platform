@@ -102,3 +102,92 @@ def test_metrics_endpoint_exposes_drift_counters() -> None:
     assert res.status_code == 200
     assert 'arimms_ai_feedback_total{label="accurate"} 1' in res.text
     assert "arimms_ai_feedback_indexed_total 1" in res.text
+
+
+def _parse_sse_frames(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    frames: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_text.split("\n\n"):
+        event_name = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+        if event_name and data_lines:
+            frames.append((event_name, json.loads("\n".join(data_lines))))
+    return frames
+
+
+def test_chat_stream_sse_auth_and_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "stream-tok")
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    client = TestClient(create_app(tool_registry=_make_registry()))
+    unauth = client.post(
+        "/v1/chat/stream",
+        json={"run_id": "r1", "session_id": "s1", "message": "hello"},
+    )
+    assert unauth.status_code == 401
+
+    res = client.post(
+        "/v1/chat/stream",
+        headers={"Authorization": "Bearer stream-tok"},
+        json={
+            "run_id": "run-stream-1",
+            "session_id": "sess-stream-1",
+            "message": "node:node-a có incident gì trong 30d qua?",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("text/event-stream")
+    assert res.headers["x-accel-buffering"] == "no"
+    assert "no-cache" in res.headers["cache-control"]
+
+    frames = _parse_sse_frames(res.text)
+    names = [name for name, _ in frames]
+    assert "run_start" in names
+    assert "tool_start" in names
+    assert "tool_end" in names
+    assert "answer.delta" in names
+    assert names[-1] == "answer.final"
+    t_start = next(data for name, data in frames if name == "tool_start")
+    t_end = next(data for name, data in frames if name == "tool_end")
+    assert t_start["payload"]["call_id"] == t_end["payload"]["call_id"]
+    assert "Tìm thấy 1 sự cố" in t_end["payload"]["result_summary"]
+    final_data = frames[-1][1]
+    assert final_data["payload"]["run_id"] == "run-stream-1"
+    assert "inc-demo-1" in final_data["payload"]["answer"]
+
+
+def test_chat_stream_emits_run_failed_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SRE_AGENT_DISPATCH_TOKEN", "stream-tok")
+    client = TestClient(create_app(tool_registry=_make_registry()))
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom-stream")
+
+    from ai_runtime.harness import SreAgentHarness
+
+    monkeypatch.setattr(SreAgentHarness, "run_chat", _boom)
+    res = client.post(
+        "/v1/chat/stream",
+        headers={"Authorization": "Bearer stream-tok"},
+        json={"run_id": "r-fail", "session_id": "s-fail", "message": "hi"},
+    )
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert frames[-1][0] == "run.failed"
+    assert "boom-stream" in frames[-1][1]["payload"]["error"]
+
+
+def test_chat_stream_503_when_token_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SRE_AGENT_DISPATCH_TOKEN", raising=False)
+    monkeypatch.delenv("SRE_AGENT_ALLOW_UNAUTHENTICATED_DEV", raising=False)
+    client = TestClient(create_app(tool_registry=_make_registry()))
+    res = client.post(
+        "/v1/chat/stream",
+        json={"run_id": "r-503", "session_id": "s-503", "message": "hi"},
+    )
+    assert res.status_code == 503

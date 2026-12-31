@@ -12,9 +12,11 @@ import json
 import logging
 import math
 import os
+import queue
 import re
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -24,6 +26,7 @@ from urllib.request import Request, build_opener, urlopen
 _STDLIB_URLOPEN = urlopen
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 
 from ai_runtime.harness import (
     CoreBackendReadOnlyClient,
@@ -664,6 +667,8 @@ def create_app(
 
         if callback_url and not sync:
             def _emit_cb(ev: HarnessEventV1) -> None:
+                if ev.event in {"answer.delta", "thinking.delta"}:
+                    return
                 _post_json_with_retry(
                     callback_url,
                     {
@@ -713,6 +718,93 @@ def create_app(
             }
 
         return harness.run_chat(req)
+
+    @service.post("/v1/chat/stream")
+    def chat_stream(
+        req: ChatRequestV1,
+        authorization: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        _verify_dispatch_token(authorization)
+        active_llm = llm if llm is not None else create_llm_client_from_env()
+        harness = SreAgentHarness(_resolve_tool_registry(), llm=active_llm)
+        q: queue.Queue[str | None] = queue.Queue()
+        cancel_event = threading.Event()
+
+        def _format_sse(event_name: str, data: dict[str, Any]) -> str:
+            return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+        def _on_event(ev: HarnessEventV1) -> None:
+            if cancel_event.is_set():
+                return
+            q.put(
+                _format_sse(
+                    ev.event,
+                    {
+                        "event": ev.event,
+                        "summary": ev.summary,
+                        "payload": ev.payload,
+                        "timestamp": ev.timestamp,
+                    },
+                )
+            )
+
+        def _worker() -> None:
+            try:
+                chat_resp = harness.run_chat(req, on_event=_on_event, cancel_event=cancel_event)
+                if not cancel_event.is_set():
+                    q.put(
+                        _format_sse(
+                            "answer.final",
+                            {
+                                "event": "answer.final",
+                                "summary": "Hoàn tất trả lời.",
+                                "payload": chat_resp.model_dump(),
+                                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            },
+                        )
+                    )
+            except Exception as exc:
+                logger.exception("Streaming chat failed run_id=%s", req.run_id)
+                if not cancel_event.is_set():
+                    q.put(
+                        _format_sse(
+                            "run.failed",
+                            {
+                                "event": "run.failed",
+                                "summary": f"Lỗi xử lý yêu cầu: {type(exc).__name__}",
+                                "payload": {"error": f"{type(exc).__name__}: {exc}"},
+                                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            },
+                        )
+                    )
+            finally:
+                q.put(None)
+
+        thread = threading.Thread(target=_worker, name=f"chat-stream-{req.run_id}", daemon=True)
+        thread.start()
+
+        def _iter_sse() -> Iterator[str]:
+            try:
+                while True:
+                    try:
+                        frame = q.get(timeout=15.0)
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+                        continue
+                    if frame is None:
+                        break
+                    yield frame
+            finally:
+                cancel_event.set()
+
+        return StreamingResponse(
+            _iter_sse(),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     return service
 
