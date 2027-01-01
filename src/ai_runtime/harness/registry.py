@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from ai_runtime.harness.core_client import (
     _unwrap_data,
 )
 from ai_runtime.harness.hooks import PostToolHook, PreToolHook
+from ai_runtime.web_search import WebSearchProviderPort
 from contracts.common import EvidenceRef
 from contracts.v1 import (
     LLMToolSpec,
@@ -144,6 +146,86 @@ class ToolRegistry:
 
 
 _CANONICAL_PREFIXES = ("asset:", "rack:", "room:", "site:", "workload:")
+_ASSET_UUID_RE = re.compile(
+    r"\basset:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
+
+
+def _extract_human_asset_name(asset: Any) -> str | None:
+    if not isinstance(asset, dict):
+        return None
+    for key in ("name", "display_name", "hostname", "host_name"):
+        val = asset.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    hardware = asset.get("hardware")
+    if isinstance(hardware, dict):
+        hostname = hardware.get("hostname")
+        if isinstance(hostname, str) and hostname.strip():
+            return hostname.strip()
+    return None
+
+
+def _resolve_asset_name_map(
+    core_client: CoreBackendReadOnlyClient,
+    refs: list[str],
+    *,
+    max_lookups: int = 15,
+) -> dict[str, str]:
+    """Resolve ``asset:<uuid>`` strings to human-readable asset names (best-effort)."""
+    if not hasattr(core_client, "get_asset"):
+        return {}
+    uuids: list[str] = []
+    seen: set[str] = set()
+    for text in refs:
+        if not isinstance(text, str):
+            continue
+        for m in _ASSET_UUID_RE.finditer(text):
+            uid = m.group(1)
+            lower = uid.lower()
+            if lower not in seen:
+                seen.add(lower)
+                uuids.append(uid)
+            if len(uuids) >= max_lookups:
+                break
+        if len(uuids) >= max_lookups:
+            break
+
+    name_map: dict[str, str] = {}
+    for uid in uuids:
+        try:
+            raw = _unwrap_data(core_client.get_asset(uid))
+        except Exception:
+            continue
+        human = _extract_human_asset_name(raw)
+        if human:
+            name_map[f"asset:{uid}"] = human
+            name_map[f"asset:{uid.lower()}"] = human
+    return name_map
+
+
+def _replace_asset_uuids(text: str, name_map: dict[str, str]) -> str:
+    if not text or not name_map:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        full = match.group(0)
+        return name_map.get(full) or name_map.get(full.lower()) or full
+
+    return _ASSET_UUID_RE.sub(_sub, text)
+
+
+def _enrich_incident_item(item: dict[str, Any], name_map: dict[str, str]) -> dict[str, Any]:
+    out = dict(item)
+    root_ref = out.get("root_asset_ref")
+    if isinstance(root_ref, str) and root_ref.strip():
+        resolved = name_map.get(root_ref.strip()) or name_map.get(root_ref.strip().lower())
+        if resolved:
+            out["root_asset_name"] = resolved
+    raw_title = out.get("title")
+    if isinstance(raw_title, str) and raw_title.strip():
+        out["display_title"] = _replace_asset_uuids(raw_title.strip(), name_map)
+    return out
 
 
 def _resolve_canonical_asset(
@@ -250,6 +332,7 @@ def build_default_sre_tool_registry(
     *,
     core_client: CoreBackendReadOnlyClient | None = None,
     retriever: KnowledgeRetriever | None = None,
+    web_search_provider: WebSearchProviderPort | None = None,
     metrics_query_fn: Callable[[list[str], list[str] | None, int], tuple[dict[str, Any], list[str], list[EvidenceRef]]] | None = None,
     logs_query_fn: Callable[[str, str | None, int, int], tuple[list[dict[str, Any]], list[EvidenceRef]]] | None = None,
     traces_query_fn: Callable[[str, int, bool, int], tuple[list[dict[str, Any]], list[EvidenceRef]]] | None = None,
@@ -306,6 +389,35 @@ def build_default_sre_tool_registry(
 
         data = core_client.list_incidents(**kwargs)
         items = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else []
+        refs_to_resolve: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for field in ("root_asset_ref", "title"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    refs_to_resolve.append(val)
+        name_map = _resolve_asset_name_map(core_client, refs_to_resolve)
+        enriched_items = [
+            _enrich_incident_item(item, name_map) if isinstance(item, dict) else item
+            for item in items
+        ]
+        inc_citations: list[dict[str, str]] = []
+        for item in enriched_items[:8]:
+            if not isinstance(item, dict):
+                continue
+            inc_id = str(item.get("incident_id") or "").strip()
+            if not inc_id:
+                continue
+            display_title = str(item.get("display_title") or item.get("title") or inc_id).strip()
+            inc_citations.append(
+                {
+                    "doc_id": inc_id,
+                    "title": display_title[:160],
+                    "source": "incident",
+                    "source_uri": f"/incidents/{inc_id}",
+                }
+            )
         return ToolResultV1(
             call_id="",
             tool_name="list_node_incidents",
@@ -315,7 +427,8 @@ def build_default_sre_tool_registry(
                 "asset_ref": resolved_ref,
                 "days": days,
                 "from": from_iso,
-                "incidents": items,
+                "incidents": enriched_items,
+                "citations": inc_citations,
             },
             evidence_refs=[
                 EvidenceRef(
@@ -340,8 +453,27 @@ def build_default_sre_tool_registry(
             inc_refs = _extract_incident_asset_refs(data)
             if not inc_refs or not any(ref in allowed_set for ref in inc_refs):
                 return _deny_asset_scope("get_incident_detail", inc_refs or [incident_id])
+        enriched = data
+        if isinstance(data, dict):
+            refs_to_resolve = [
+                str(v)
+                for v in (data.get("root_asset_ref"), data.get("title"), *(data.get("asset_refs") or []))
+                if isinstance(v, str) and v.strip()
+            ]
+            name_map = _resolve_asset_name_map(core_client, refs_to_resolve)
+            enriched = _enrich_incident_item(data, name_map)
+            inc_id = str(enriched.get("incident_id") or incident_id).strip()
+            display_title = str(enriched.get("display_title") or enriched.get("title") or inc_id).strip()
+            enriched["citations"] = [
+                {
+                    "doc_id": inc_id,
+                    "title": display_title[:160],
+                    "source": "incident",
+                    "source_uri": f"/incidents/{inc_id}",
+                }
+            ]
         return ToolResultV1(
-            call_id="", tool_name="get_incident_detail", ok=True, data=data,
+            call_id="", tool_name="get_incident_detail", ok=True, data=enriched,
             evidence_refs=[
                 EvidenceRef(
                     source="core_api",
@@ -377,9 +509,23 @@ def build_default_sre_tool_registry(
             else None
         )
         blast = _unwrap_data(core_client.get_blast_radius(canonical_ref, depth=2))
+        asset_label = _extract_human_asset_name(asset) or canonical_ref
         return ToolResultV1(
             call_id="", tool_name="get_asset_topology", ok=True,
-            data={"asset_ref": canonical_ref, "asset": asset, "blast_radius": blast},
+            data={
+                "asset_ref": canonical_ref,
+                "asset_name": asset_label,
+                "asset": asset,
+                "blast_radius": blast,
+                "citations": [
+                    {
+                        "doc_id": asset_id,
+                        "title": asset_label,
+                        "source": "asset",
+                        "source_uri": "/assets",
+                    }
+                ],
+            },
             evidence_refs=[
                 EvidenceRef(
                     source="core_api",
@@ -586,6 +732,53 @@ def build_default_sre_tool_registry(
         },
         handler=_search_knowledge,
     )
+    if web_search_provider is not None:
+        def _search_web(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
+            query = str(args.get("query") or "").strip()
+            if not query:
+                raise ValueError("query is required")
+            max_results = max(1, min(8, int(args.get("max_results") or 5)))
+            results = web_search_provider.search(query, max_results=max_results)
+            citations = [
+                {
+                    "doc_id": r.domain,
+                    "title": r.title,
+                    "source": "web",
+                    "source_uri": r.url,
+                }
+                for r in results
+            ]
+            ev_refs = [EvidenceRef(source="web", query_ref=r.url) for r in results]
+            return ToolResultV1(
+                call_id="",
+                tool_name="search_web",
+                ok=True,
+                data={
+                    "provider": web_search_provider.provider_name,
+                    "query": query,
+                    "results": [r.model_dump() for r in results],
+                    "citations": citations,
+                },
+                evidence_refs=ev_refs,
+            )
+
+        reg.register(
+            name="search_web",
+            description=(
+                "Search the public web for official vendor documentation, CVEs, error codes, "
+                "or troubleshooting guides and return verifiable reference URLs."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+            },
+            handler=_search_web,
+            policy=ToolPolicyV1(max_calls_per_run=3, timeout_s=10.0),
+        )
     if rca_fn is not None:
         reg.register(
             name="run_deterministic_rca",

@@ -42,6 +42,10 @@ from ai_runtime.http_security import (
 from ai_runtime.llm import create_llm_client_from_env
 from ai_runtime.orchestrator import run_investigation
 from ai_runtime.scheduling import SchedulingSynthesizerLLM, create_scheduling_router
+from ai_runtime.web_search import (
+    WebSearchProviderPort,
+    create_web_search_provider_from_env,
+)
 from contracts.v1 import (
     ChatRequestV1,
     ChatResponseV1,
@@ -496,6 +500,7 @@ def create_app(
     tool_registry: ToolRegistry | None = None,
     drift_store: DriftStorePort | None = None,
     core_client: CoreBackendReadOnlyClient | None = None,
+    web_search_provider: WebSearchProviderPort | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Create a FastAPI instance with optional injected dependencies and lifespan."""
@@ -521,9 +526,15 @@ def create_app(
             )
             if base:
                 active_core = CoreBackendReadOnlyClient(base)
+        active_web_search = (
+            web_search_provider
+            if web_search_provider is not None
+            else create_web_search_provider_from_env()
+        )
         return build_default_sre_tool_registry(
             core_client=active_core,
             retriever=_resolve_retriever(),
+            web_search_provider=active_web_search,
         )
 
     @service.get("/healthz")
