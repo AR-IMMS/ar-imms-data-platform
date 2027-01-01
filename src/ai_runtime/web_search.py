@@ -12,6 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
+from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
@@ -164,6 +167,20 @@ def parse_duckduckgo_html(html_text: str, *, max_results: int = 5) -> list[WebSe
     return results
 
 
+_DDG_CHALLENGE_MARKERS = (
+    "anomaly-modal",
+    "please complete the following challenge",
+    "are you a human",
+    "captcha",
+    "bots use duckduckgo",
+)
+
+
+def _is_ddg_challenge(html_text: str) -> bool:
+    lower = html_text.lower()
+    return any(marker in lower for marker in _DDG_CHALLENGE_MARKERS)
+
+
 class DuckDuckGoWebSearchProvider:
     """Zero-API-key web search provider backed by DuckDuckGo HTML endpoint."""
 
@@ -189,9 +206,19 @@ class DuckDuckGoWebSearchProvider:
         )
         try:
             with urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+                status = getattr(resp, "status", 200)
+                if status in {403, 429}:
+                    raise RuntimeError(f"DuckDuckGo rate-limited (HTTP {status})")
                 html_text = resp.read(512_000).decode("utf-8", errors="replace")
-        except (HTTPError, URLError, TimeoutError) as exc:
+        except HTTPError as exc:
+            exc.close()
+            if exc.code in {403, 429}:
+                raise RuntimeError(f"DuckDuckGo rate-limited (HTTP {exc.code})") from None
+            raise RuntimeError(f"DuckDuckGo search failed: HTTPError: {exc.code}") from None
+        except (URLError, TimeoutError) as exc:
             raise RuntimeError(f"DuckDuckGo search failed: {type(exc).__name__}: {exc}") from None
+        if _is_ddg_challenge(html_text):
+            raise RuntimeError("DuckDuckGo CAPTCHA or challenge detected")
         return parse_duckduckgo_html(html_text, max_results=max_results)
 
 
@@ -317,35 +344,162 @@ class SearxngWebSearchProvider:
         return out
 
 
-def create_web_search_provider_from_env() -> WebSearchProviderPort | None:
-    """Instantiate the configured web search provider from environment variables."""
-    name = (os.environ.get("WEB_SEARCH_PROVIDER") or "duckduckgo").strip().lower()
-    raw_timeout = os.environ.get("WEB_SEARCH_TIMEOUT_S", "8").strip()
-    try:
-        timeout_s = max(1.0, min(30.0, float(raw_timeout)))
-    except ValueError:
-        timeout_s = 8.0
+class CachedFallbackWebSearchProvider:
+    """Wraps ordered search providers with TTL cache and per-provider circuit breaker."""
 
-    if name in {"none", "disabled", "off", ""}:
-        return None
+    def __init__(
+        self,
+        providers: list[WebSearchProviderPort],
+        *,
+        cache_ttl_s: float = 300.0,
+        cooldown_s: float = 90.0,
+        max_cache_entries: int = 256,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not providers:
+            raise ValueError("At least one web search provider is required")
+        self._providers = list(providers)
+        self._cache_ttl_s = max(0.0, cache_ttl_s)
+        self._cooldown_s = max(1.0, cooldown_s)
+        self._max_cache_entries = max(1, max_cache_entries)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, int], tuple[float, list[WebSearchResult]]] = {}
+        self._cooldown_until: dict[str, float] = {}
+
+    @property
+    def provider_name(self) -> str:
+        return "+".join(p.provider_name for p in self._providers)
+
+    def _ordered_candidates(self, now: float) -> list[WebSearchProviderPort]:
+        with self._lock:
+            ready = [
+                p
+                for p in self._providers
+                if self._cooldown_until.get(p.provider_name, 0.0) <= now
+            ]
+            if ready:
+                return ready
+            # All providers are in cooldown; probe the one expiring soonest.
+            return [
+                min(
+                    self._providers,
+                    key=lambda p: self._cooldown_until.get(p.provider_name, 0.0),
+                )
+            ]
+
+    def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
+        cleaned = " ".join(query.strip().split())
+        if not cleaned:
+            return []
+        limit = max(1, min(10, int(max_results)))
+        cache_key = (cleaned.lower(), limit)
+        now = self._clock()
+
+        if self._cache_ttl_s > 0:
+            with self._lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    return list(cached[1])
+                if cached is not None:
+                    self._cache.pop(cache_key, None)
+
+        candidates = self._ordered_candidates(now)
+        last_error: Exception | None = None
+        for provider in candidates:
+            try:
+                hits = provider.search(cleaned, max_results=limit)
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Web search provider %s failed; cooling down for %.0fs: %s",
+                    provider.provider_name,
+                    self._cooldown_s,
+                    exc,
+                )
+                with self._lock:
+                    self._cooldown_until[provider.provider_name] = self._clock() + self._cooldown_s
+                continue
+
+            with self._lock:
+                self._cooldown_until.pop(provider.provider_name, None)
+                if hits and self._cache_ttl_s > 0:
+                    if cache_key in self._cache:
+                        self._cache.pop(cache_key, None)
+                    elif len(self._cache) >= self._max_cache_entries:
+                        oldest = next(iter(self._cache))
+                        self._cache.pop(oldest, None)
+                    self._cache[cache_key] = (self._clock() + self._cache_ttl_s, list(hits))
+            return hits
+
+        if last_error is not None:
+            raise last_error
+        return []
+
+
+def _instantiate_single_provider(name: str, timeout_s: float) -> WebSearchProviderPort | None:
     if name in {"duckduckgo", "ddg"}:
         return DuckDuckGoWebSearchProvider(timeout_s=timeout_s)
     if name == "tavily":
         api_key = os.environ.get("TAVILY_API_KEY", "").strip()
         if not api_key:
-            logger.warning(
-                "WEB_SEARCH_PROVIDER=tavily requires TAVILY_API_KEY; web search disabled."
-            )
             return None
         return TavilyWebSearchProvider(api_key=api_key, timeout_s=timeout_s)
     if name == "searxng":
         base_url = os.environ.get("SEARXNG_BASE_URL", "").strip()
         if not base_url:
-            logger.warning(
-                "WEB_SEARCH_PROVIDER=searxng requires SEARXNG_BASE_URL; web search disabled."
-            )
             return None
         return SearxngWebSearchProvider(base_url=base_url, timeout_s=timeout_s)
-
-    logger.warning("Unknown WEB_SEARCH_PROVIDER=%r; disabling web search.", name)
+    logger.warning("Unknown web search provider %r; skipping.", name)
     return None
+
+
+def _read_clamped_float(env_name: str, default: float, low: float, high: float) -> float:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, float(raw)))
+    except ValueError:
+        return default
+
+
+def create_web_search_provider_from_env() -> WebSearchProviderPort | None:
+    """Instantiate a cached, circuit-broken, auto-fallback web search chain from env."""
+    timeout_s = _read_clamped_float("WEB_SEARCH_TIMEOUT_S", 8.0, 1.0, 30.0)
+    cache_ttl_s = _read_clamped_float("WEB_SEARCH_CACHE_TTL_S", 300.0, 0.0, 3600.0)
+    cooldown_s = _read_clamped_float("WEB_SEARCH_COOLDOWN_S", 90.0, 15.0, 600.0)
+
+    raw_chain = os.environ.get("WEB_SEARCH_PROVIDERS", "").strip()
+    if raw_chain:
+        names = [part.strip().lower() for part in raw_chain.split(",") if part.strip()]
+        if any(n in {"none", "disabled", "off"} for n in names) and len(names) == 1:
+            return None
+    else:
+        primary = (os.environ.get("WEB_SEARCH_PROVIDER") or "duckduckgo").strip().lower()
+        if primary in {"none", "disabled", "off", ""}:
+            return None
+        names = [primary]
+        # Auto-append configured backups so DuckDuckGo rate-limits fall back transparently.
+        for backup in ("tavily", "searxng"):
+            if backup not in names:
+                names.append(backup)
+
+    providers: list[WebSearchProviderPort] = []
+    seen: set[str] = set()
+    for name in names:
+        canonical = "duckduckgo" if name == "ddg" else name
+        if canonical in seen or canonical in {"none", "disabled", "off"}:
+            continue
+        seen.add(canonical)
+        inst = _instantiate_single_provider(canonical, timeout_s)
+        if inst is not None:
+            providers.append(inst)
+
+    if not providers:
+        return None
+    return CachedFallbackWebSearchProvider(
+        providers,
+        cache_ttl_s=cache_ttl_s,
+        cooldown_s=cooldown_s,
+    )

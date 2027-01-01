@@ -126,9 +126,15 @@ def test_parse_duckduckgo_html_unwraps_uddg_and_filters_unsafe_urls() -> None:
 
 
 def test_create_web_search_provider_from_env(monkeypatch: Any) -> None:
+    from ai_runtime.web_search import CachedFallbackWebSearchProvider
+
     monkeypatch.delenv("WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("WEB_SEARCH_PROVIDERS", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
     default_provider = create_web_search_provider_from_env()
-    assert isinstance(default_provider, DuckDuckGoWebSearchProvider)
+    assert isinstance(default_provider, CachedFallbackWebSearchProvider)
+    assert default_provider.provider_name == "duckduckgo"
 
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "disabled")
     assert create_web_search_provider_from_env() is None
@@ -137,13 +143,18 @@ def test_create_web_search_provider_from_env(monkeypatch: Any) -> None:
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     assert create_web_search_provider_from_env() is None
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test-key")
-    assert isinstance(create_web_search_provider_from_env(), TavilyWebSearchProvider)
+    tavily_provider = create_web_search_provider_from_env()
+    assert isinstance(tavily_provider, CachedFallbackWebSearchProvider)
+    assert tavily_provider.provider_name == "tavily"
 
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "searxng")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
     assert create_web_search_provider_from_env() is None
     monkeypatch.setenv("SEARXNG_BASE_URL", "http://searxng.internal:8080")
-    assert isinstance(create_web_search_provider_from_env(), SearxngWebSearchProvider)
+    searxng_provider = create_web_search_provider_from_env()
+    assert isinstance(searxng_provider, CachedFallbackWebSearchProvider)
+    assert searxng_provider.provider_name == "searxng"
 
 
 def test_harness_emits_web_and_internal_citations_and_resolves_asset_names() -> None:
@@ -188,3 +199,93 @@ def test_harness_emits_web_and_internal_citations_and_resolves_asset_names() -> 
     web_cit = next(c for c in resp.citations if c.get("source") == "web")
     assert web_cit["source_uri"] == web_hit.url
     assert web_cit["doc_id"] == "postgresql.org"
+
+
+def test_cached_fallback_web_search_cache_key_and_circuit_breaker() -> None:
+    from ai_runtime.web_search import CachedFallbackWebSearchProvider
+
+    clock_val = 100.0
+    calls: list[tuple[str, str, int]] = []
+
+    class _CountingProvider:
+        def __init__(self, name: str, should_fail: bool = False, empty: bool = False) -> None:
+            self.provider_name = name
+            self.should_fail = should_fail
+            self.empty = empty
+
+        def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
+            calls.append((self.provider_name, query, max_results))
+            if self.should_fail:
+                raise RuntimeError(f"{self.provider_name} CAPTCHA or rate-limit")
+            if self.empty:
+                return []
+            return [
+                WebSearchResult(
+                    title=f"Hit from {self.provider_name} #{i}",
+                    url=f"https://example.com/{self.provider_name}/{i}",
+                    snippet="snippet",
+                    domain="example.com",
+                    provider=self.provider_name,
+                )
+                for i in range(max_results)
+            ]
+
+    ddg = _CountingProvider("duckduckgo", should_fail=True)
+    tavily = _CountingProvider("tavily", should_fail=False)
+    provider = CachedFallbackWebSearchProvider(
+        [ddg, tavily],
+        cache_ttl_s=300.0,
+        cooldown_s=90.0,
+        clock=lambda: clock_val,
+    )
+
+    # First query fails on ddg, falls back to tavily, caches (query, max_results=2).
+    hits_2 = provider.search("postgres oom", max_results=2)
+    assert len(hits_2) == 2
+    assert hits_2[0].provider == "tavily"
+    assert calls == [("duckduckgo", "postgres oom", 2), ("tavily", "postgres oom", 2)]
+
+    # Same (query, max_results=2) hits cache with zero extra upstream calls.
+    calls.clear()
+    hits_cached = provider.search("  Postgres OOM ", max_results=2)
+    assert len(hits_cached) == 2
+    assert calls == []
+
+    # Different max_results=4 bypasses cache AND skips cooled-down ddg directly!
+    clock_val += 10.0
+    hits_4 = provider.search("postgres oom", max_results=4)
+    assert len(hits_4) == 4
+    assert calls == [("tavily", "postgres oom", 4)]
+
+    # After cooldown expires, ddg is probed again.
+    clock_val += 100.0
+    calls.clear()
+    ddg.should_fail = False
+    hits_recovered = provider.search("redis eviction", max_results=1)
+    assert hits_recovered[0].provider == "duckduckgo"
+    assert calls == [("duckduckgo", "redis eviction", 1)]
+
+    # Empty results must not be cached.
+    empty_prov = _CountingProvider("empty_p", empty=True)
+    empty_wrap = CachedFallbackWebSearchProvider([empty_prov], cache_ttl_s=300.0)
+    assert empty_wrap.search("nothing", max_results=3) == []
+    assert empty_wrap.search("nothing", max_results=3) == []
+    assert len([c for c in calls if c[0] == "empty_p"]) == 2
+
+
+def test_create_web_search_provider_env_auto_fallback_chain(monkeypatch: Any) -> None:
+    from ai_runtime.web_search import CachedFallbackWebSearchProvider
+
+    monkeypatch.delenv("WEB_SEARCH_PROVIDERS", raising=False)
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "duckduckgo")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://searxng.local:8080")
+    wrapped = create_web_search_provider_from_env()
+    assert isinstance(wrapped, CachedFallbackWebSearchProvider)
+    assert wrapped.provider_name == "duckduckgo+tavily+searxng"
+
+    monkeypatch.setenv("WEB_SEARCH_PROVIDERS", "searxng,duckduckgo")
+    custom = create_web_search_provider_from_env()
+    assert isinstance(custom, CachedFallbackWebSearchProvider)
+    assert custom.provider_name == "searxng+duckduckgo"
+
