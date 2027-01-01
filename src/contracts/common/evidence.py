@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-EvidenceSource = Literal["prometheus", "loki", "tempo", "qdrant", "r2", "snapshot", "core_api"]
+EvidenceSource = Literal["prometheus", "loki", "tempo", "qdrant", "r2", "snapshot", "core_api", "web"]
 
 
 class EvidenceRef(BaseModel):
