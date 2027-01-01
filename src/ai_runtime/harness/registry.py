@@ -857,6 +857,214 @@ def build_default_sre_tool_registry(
         },
         handler=_search_knowledge,
     )
+    # Domain: maintenance & scheduling (bounded read-only context)
+    if core_client is not None:
+        def _list_maintenance_activities(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
+            raw_asset_ref = str(args.get("asset_ref") or "").strip() or None
+            incident_id = str(args.get("incident_id") or "").strip() or None
+            status = str(args.get("status") or "").strip() or None
+            days = max(1, min(90, int(args.get("days") or 30)))
+            limit = max(1, min(25, int(args.get("limit") or 10)))
+
+            resolved_ref: str | None = None
+            asset_id: str | None = None
+            if raw_asset_ref:
+                found_ref, found_id = _resolve_canonical_asset(core_client, raw_asset_ref)
+                if found_ref is None or found_id is None:
+                    return ToolResultV1(
+                        call_id="",
+                        tool_name="list_maintenance_activities",
+                        ok=False,
+                        error_code="NO_DATA",
+                        error_message=f"Asset '{raw_asset_ref}' was not found.",
+                    )
+                denied = _check_single_asset_scope(found_ref, ctx, "list_maintenance_activities")
+                if denied is not None:
+                    return denied
+                resolved_ref, asset_id = found_ref, found_id
+
+            raw = core_client.list_maintenance_activities(
+                asset_id=asset_id,
+                incident_id=incident_id,
+                status=status,
+                lookback_days=days,
+                page_size=limit,
+            )
+            items = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), list) else []
+            refs: list[str] = []
+            for item in items:
+                if isinstance(item, dict):
+                    for aid in item.get("asset_ids") or []:
+                        if isinstance(aid, str) and aid.strip():
+                            refs.append(aid if aid.startswith("asset:") else f"asset:{aid}")
+            name_map = _resolve_asset_name_map(core_client, refs)
+            enriched: list[dict[str, Any]] = []
+            citations: list[dict[str, str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                copy = dict(item)
+                names = [
+                    name_map.get(f"asset:{aid}") or name_map.get(f"asset:{aid.lower()}") or aid
+                    for aid in (copy.get("asset_ids") or [])
+                    if isinstance(aid, str)
+                ]
+                if names:
+                    copy["asset_names"] = names
+                enriched.append(copy)
+                act_id = str(copy.get("activity_id") or "").strip()
+                if act_id and len(citations) < 6:
+                    citations.append(
+                        {
+                            "doc_id": act_id,
+                            "title": str(copy.get("title") or act_id)[:120],
+                            "source": "maintenance",
+                            "source_uri": f"/maintenance?activityId={act_id}",
+                        }
+                    )
+            return ToolResultV1(
+                call_id="",
+                tool_name="list_maintenance_activities",
+                ok=True,
+                data={
+                    "asset_ref": resolved_ref,
+                    "lookback_days": days,
+                    "activities": enriched,
+                    "citations": citations,
+                },
+                evidence_refs=[
+                    EvidenceRef(
+                        source="core_api",
+                        query_ref=f"GET /api/v1/internal/sre/maintenance-activities?asset_id={asset_id or '*'}&lookback_days={days}",
+                    )
+                ],
+            )
+
+        def _list_maintenance_windows(args: dict[str, Any], ctx: ToolContextV1) -> ToolResultV1:
+            raw_asset_ref = str(args.get("asset_ref") or "").strip() or None
+            status = str(args.get("status") or "").strip() or None
+            past_days = max(0, min(60, int(args.get("past_days") if args.get("past_days") is not None else 7)))
+            future_days = max(1, min(60, int(args.get("future_days") or 14)))
+            limit = max(1, min(25, int(args.get("limit") or 10)))
+            include_freezes = bool(args.get("include_change_freezes", True))
+
+            asset_id: str | None = None
+            if raw_asset_ref:
+                found_ref, found_id = _resolve_canonical_asset(core_client, raw_asset_ref)
+                if found_ref is None or found_id is None:
+                    return ToolResultV1(
+                        call_id="",
+                        tool_name="list_maintenance_windows",
+                        ok=False,
+                        error_code="NO_DATA",
+                        error_message=f"Asset '{raw_asset_ref}' was not found.",
+                    )
+                denied = _check_single_asset_scope(found_ref, ctx, "list_maintenance_windows")
+                if denied is not None:
+                    return denied
+                asset_id = found_id
+
+            now = datetime.now(timezone.utc)
+            from_utc = (now - timedelta(days=past_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            to_utc = (now + timedelta(days=future_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            win_raw = core_client.list_scheduling_windows(
+                asset_id=asset_id,
+                status=status,
+                from_utc=from_utc,
+                to_utc=to_utc,
+                page_size=limit,
+            )
+            windows = win_raw.get("data") if isinstance(win_raw, dict) and isinstance(win_raw.get("data"), list) else []
+            freezes: list[Any] = []
+            if include_freezes:
+                frz_raw = core_client.list_change_freezes(
+                    status="ACTIVE",
+                    from_utc=(now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    to_utc=to_utc,
+                    page_size=10,
+                )
+                if isinstance(frz_raw, dict) and isinstance(frz_raw.get("data"), list):
+                    freezes = frz_raw["data"]
+
+            citations: list[dict[str, str]] = []
+            for w in windows[:6]:
+                if isinstance(w, dict):
+                    wid = str(w.get("window_id") or "").strip()
+                    if wid:
+                        citations.append(
+                            {
+                                "doc_id": wid,
+                                "title": str(w.get("title") or wid)[:120],
+                                "source": "scheduling",
+                                "source_uri": "/maintenance",
+                            }
+                        )
+            return ToolResultV1(
+                call_id="",
+                tool_name="list_maintenance_windows",
+                ok=True,
+                data={
+                    "from_utc": from_utc,
+                    "to_utc": to_utc,
+                    "windows": windows,
+                    "active_change_freezes": freezes,
+                    "citations": citations,
+                },
+                evidence_refs=[
+                    EvidenceRef(
+                        source="core_api",
+                        query_ref=f"GET /api/v1/internal/sre/scheduling/windows?asset_id={asset_id or '*'}&from_utc={from_utc}",
+                    )
+                ],
+            )
+
+        reg.register(
+            name="list_maintenance_activities",
+            description=(
+                "List recent Ticket-driven Maintenance Activities (bounded default 30d window, max 25 items). "
+                "Accepts canonical asset:<id> or a human node name (e.g. 'Chennie')."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "asset_ref": {"type": "string"},
+                    "incident_id": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["PLANNED", "IN_PROGRESS", "COMPLETED", "ABORTED", "CANCELLED"],
+                    },
+                    "days": {"type": "integer", "minimum": 1, "maximum": 90},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                },
+            },
+            handler=_list_maintenance_activities,
+            policy=ToolPolicyV1(required_permissions=["maintenance:read"]),
+        )
+        reg.register(
+            name="list_maintenance_windows",
+            description=(
+                "List scheduled/active Maintenance Windows and active Change Freezes "
+                "(bounded default [now-7d, now+14d], max 25 windows)."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "asset_ref": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["SCHEDULED", "ACTIVE", "COMPLETED", "CANCELLED"],
+                    },
+                    "past_days": {"type": "integer", "minimum": 0, "maximum": 60},
+                    "future_days": {"type": "integer", "minimum": 1, "maximum": 60},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                    "include_change_freezes": {"type": "boolean"},
+                },
+            },
+            handler=_list_maintenance_windows,
+            policy=ToolPolicyV1(required_permissions=["scheduling:read"]),
+        )
+
+    # Domain: public web search (pluggable, cached, circuit-broken)
     if web_search_provider is not None:
         def _search_web(args: dict[str, Any], _ctx: ToolContextV1) -> ToolResultV1:
             query = str(args.get("query") or "").strip()
