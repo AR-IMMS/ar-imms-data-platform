@@ -11,6 +11,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterator
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -23,6 +24,7 @@ from contracts.v1 import (
     LLMMessage,
     LLMProviderConfig,
     LLMResponse,
+    LLMStreamChunk,
     LLMToolCall,
     LLMToolSpec,
     LLMUsage,
@@ -99,6 +101,56 @@ class _ProviderHTTPError(RuntimeError):
         self.status_code = status_code
 
 
+def _http_post_sse(
+    url: str,
+    body: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    provider: str,
+    timeout_s: float,
+) -> Iterator[tuple[str | None, str]]:
+    """POST JSON and yield parsed ``(event_name, data)`` SSE frames incrementally."""
+    req = Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            **headers,
+        },
+        method="POST",
+    )
+    try:
+        resp = urlopen(req, timeout=timeout_s)  # noqa: S310
+    except HTTPError as exc:
+        raise _ProviderHTTPError(provider, exc.code) from None
+    except URLError as exc:
+        raise RuntimeError(f"{provider} network error: {type(exc.reason).__name__}") from None
+
+    with resp:
+        event_name: str | None = None
+        data_lines: list[str] = []
+        for raw_line in resp:
+            if isinstance(raw_line, bytes):
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            else:
+                line = str(raw_line).rstrip("\r\n")
+            if line == "":
+                if data_lines:
+                    yield event_name, "\n".join(data_lines)
+                    event_name = None
+                    data_lines = []
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip() or None
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+        if data_lines:
+            yield event_name, "\n".join(data_lines)
+
+
 def build_brief_messages(
     req: InvestigationRequestV1,
     evidence: EvidenceBundleV1,
@@ -162,6 +214,18 @@ class NoopLLMProvider:
     ) -> LLMResponse:
         _ = (messages, tools, temperature, max_tokens)
         raise RuntimeError("LLM provider not configured")
+
+    def stream_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Iterator[LLMStreamChunk]:
+        _ = (messages, tools, temperature, max_tokens)
+        raise RuntimeError("LLM provider not configured")
+        yield  # pragma: no cover
 
 
 class OpenAICompatibleLLMProvider:
@@ -387,6 +451,155 @@ class OpenAICompatibleLLMProvider:
         )
         return self._parse_response(data, int((time.monotonic() - t0) * 1000))
 
+    def stream_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Iterator[LLMStreamChunk]:
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": self._encode_messages(messages),
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters_json_schema,
+                    },
+                }
+                for t in tools
+            ]
+            body["tool_choice"] = "auto"
+        t0 = time.monotonic()
+        try:
+            events = _http_post_sse(
+                self._endpoint(),
+                body,
+                headers=self._headers(),
+                provider=self.provider_name,
+                timeout_s=self.timeout_s,
+            )
+            first_iter = iter(events)
+            first_event = next(first_iter, None)
+        except _ProviderHTTPError as exc:
+            if exc.status_code not in {400, 422} or "stream_options" not in body:
+                raise
+            body.pop("stream_options", None)
+            first_iter = iter(
+                _http_post_sse(
+                    self._endpoint(),
+                    body,
+                    headers=self._headers(),
+                    provider=self.provider_name,
+                    timeout_s=self.timeout_s,
+                )
+            )
+            first_event = next(first_iter, None)
+
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+        usage = LLMUsage()
+        model = self.model_name
+        finish_raw = "stop"
+
+        def _iter_all() -> Iterator[tuple[str | None, str]]:
+            if first_event is not None:
+                yield first_event
+            yield from first_iter
+
+        for _, raw_data in _iter_all():
+            stripped = raw_data.strip()
+            if not stripped or stripped == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("model"):
+                model = str(chunk["model"])
+            usage_raw = chunk.get("usage")
+            if isinstance(usage_raw, dict):
+                usage = _make_usage(
+                    usage_raw.get("prompt_tokens"),
+                    usage_raw.get("completion_tokens"),
+                    usage_raw.get("total_tokens"),
+                )
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice0 = choices[0]
+            if choice0.get("finish_reason"):
+                finish_raw = str(choice0["finish_reason"])
+            delta = choice0.get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                thinking_parts.append(reasoning)
+                yield LLMStreamChunk(kind="thinking_delta", delta=reasoning)
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                text_parts.append(content)
+                yield LLMStreamChunk(kind="text_delta", delta=content)
+            for item in delta.get("tool_calls") or []:
+                if not isinstance(item, dict):
+                    continue
+                idx = int(item.get("index", 0))
+                slot = tc_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
+                if item.get("id"):
+                    slot["id"] = str(item["id"])
+                fn = item.get("function") or {}
+                if isinstance(fn, dict):
+                    if fn.get("name"):
+                        slot["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["args"] += str(fn["arguments"])
+
+        tool_calls: list[LLMToolCall] = []
+        for idx in sorted(tc_acc):
+            slot = tc_acc[idx]
+            try:
+                parsed_args = json.loads(slot["args"]) if slot["args"] else {}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_args = {}
+            tc = LLMToolCall(
+                call_id=slot["id"] or f"call-{idx + 1}",
+                name=slot["name"],
+                arguments=parsed_args if isinstance(parsed_args, dict) else {},
+            )
+            tool_calls.append(tc)
+            yield LLMStreamChunk(kind="tool_call", tool_call=tc)
+
+        finish: Any = (
+            "tool_calls"
+            if tool_calls or finish_raw == "tool_calls"
+            else ("length" if finish_raw == "length" else "stop")
+        )
+        yield LLMStreamChunk(
+            kind="done",
+            response=LLMResponse(
+                content="".join(text_parts),
+                thinking="".join(thinking_parts),
+                tool_calls=tool_calls,
+                finish_reason=finish,
+                model=model,
+                provider=self.provider_name,
+                usage=usage,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            ),
+        )
+
 
 def _to_gemini_schema(schema: Any) -> Any:
     """Recursively translate JSON Schema to Gemini's OpenAPI 3.0 subset."""
@@ -606,6 +819,134 @@ class AnthropicLLMProvider:
         )
         return self._parse_response(data, int((time.monotonic() - t0) * 1000))
 
+    def stream_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Iterator[LLMStreamChunk]:
+        system_text, encoded = self._encode_messages(messages)
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": encoded,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "temperature": self.temperature if temperature is None else temperature,
+            "stream": True,
+        }
+        if system_text:
+            body["system"] = system_text
+        if tools:
+            body["tools"] = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters_json_schema,
+                }
+                for t in tools
+            ]
+        t0 = time.monotonic()
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[LLMToolCall] = []
+        active_blocks: dict[int, dict[str, Any]] = {}
+        input_tokens = 0
+        output_tokens = 0
+        stop_reason = "end_turn"
+        model = self.model_name
+
+        for event_name, raw_data in _http_post_sse(
+            f"{self.base_url}/v1/messages",
+            body,
+            headers=self._headers(),
+            provider=self.provider_name,
+            timeout_s=self.timeout_s,
+        ):
+            try:
+                data = json.loads(raw_data)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            ev = event_name or str(data.get("type") or "")
+            if ev == "message_start":
+                msg = data.get("message") or {}
+                if msg.get("model"):
+                    model = str(msg["model"])
+                usage_raw = msg.get("usage") or {}
+                input_tokens = _safe_nonneg_int(usage_raw.get("input_tokens"))
+            elif ev == "content_block_start":
+                idx = int(data.get("index", 0))
+                blk = data.get("content_block") or {}
+                active_blocks[idx] = {
+                    "type": blk.get("type"),
+                    "id": blk.get("id") or f"call-{len(tool_calls) + 1}",
+                    "name": blk.get("name") or "",
+                    "json_buf": "",
+                    "input": blk.get("input") if isinstance(blk.get("input"), dict) else None,
+                }
+            elif ev == "content_block_delta":
+                delta = data.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta" and delta.get("text"):
+                    piece = str(delta["text"])
+                    text_parts.append(piece)
+                    yield LLMStreamChunk(kind="text_delta", delta=piece)
+                elif dtype == "thinking_delta" and delta.get("thinking"):
+                    piece = str(delta["thinking"])
+                    thinking_parts.append(piece)
+                    yield LLMStreamChunk(kind="thinking_delta", delta=piece)
+                elif dtype == "input_json_delta" and delta.get("partial_json") is not None:
+                    idx = int(data.get("index", 0))
+                    if idx in active_blocks:
+                        active_blocks[idx]["json_buf"] += str(delta["partial_json"])
+            elif ev == "content_block_stop":
+                idx = int(data.get("index", 0))
+                blk = active_blocks.pop(idx, None)
+                if blk and blk.get("type") == "tool_use":
+                    raw_buf = str(blk.get("json_buf") or "").strip()
+                    if raw_buf:
+                        try:
+                            args = json.loads(raw_buf)
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            args = {}
+                    else:
+                        args = blk.get("input") or {}
+                    tc = LLMToolCall(
+                        call_id=str(blk["id"]),
+                        name=str(blk["name"]),
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                    tool_calls.append(tc)
+                    yield LLMStreamChunk(kind="tool_call", tool_call=tc)
+            elif ev == "message_delta":
+                delta = data.get("delta") or {}
+                if delta.get("stop_reason"):
+                    stop_reason = str(delta["stop_reason"])
+                usage_raw = data.get("usage") or {}
+                if "output_tokens" in usage_raw:
+                    output_tokens = _safe_nonneg_int(usage_raw.get("output_tokens"))
+
+        finish: Any = (
+            "tool_calls"
+            if tool_calls or stop_reason == "tool_use"
+            else ("length" if stop_reason == "max_tokens" else "stop")
+        )
+        yield LLMStreamChunk(
+            kind="done",
+            response=LLMResponse(
+                content="".join(text_parts),
+                thinking="".join(thinking_parts),
+                tool_calls=tool_calls,
+                finish_reason=finish,
+                model=model,
+                provider=self.provider_name,
+                usage=_make_usage(input_tokens, output_tokens),
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            ),
+        )
+
 
 class GeminiLLMProvider:
     """Adapter for Gemini ``generateContent`` using header-based ``x-goog-api-key`` auth."""
@@ -622,6 +963,7 @@ class GeminiLLMProvider:
         timeout_s: float = 25.0,
         max_tokens: int = 2048,
         extra_headers: dict[str, str] | None = None,
+        include_thoughts: bool | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ValueError("Gemini API key is required")
@@ -632,12 +974,20 @@ class GeminiLLMProvider:
         self.timeout_s = timeout_s
         self.max_tokens = max_tokens
         self.extra_headers = dict(extra_headers or {})
+        self.include_thoughts = (
+            self.model_name.startswith("gemini-2.5")
+            if include_thoughts is None
+            else include_thoughts
+        )
 
     def _headers(self) -> dict[str, str]:
         return {"x-goog-api-key": self._api_key, **self.extra_headers}
 
     def _endpoint(self) -> str:
         return f"{self.base_url}/v1beta/models/{self.model_name}:generateContent"
+
+    def _stream_endpoint(self) -> str:
+        return f"{self.base_url}/v1beta/models/{self.model_name}:streamGenerateContent?alt=sse"
 
     @staticmethod
     def _encode_messages(messages: list[LLMMessage]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -810,6 +1160,146 @@ class GeminiLLMProvider:
         )
         return self._parse_response(data, int((time.monotonic() - t0) * 1000))
 
+    def stream_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[LLMToolSpec],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Iterator[LLMStreamChunk]:
+        system_instr, contents = self._encode_messages(messages)
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.temperature if temperature is None else temperature,
+            "maxOutputTokens": self.max_tokens if max_tokens is None else max_tokens,
+        }
+        if self.include_thoughts:
+            gen_cfg["thinkingConfig"] = {"includeThoughts": True}
+        body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        if system_instr:
+            body["systemInstruction"] = system_instr
+        if tools:
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters_json_schema,
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
+        t0 = time.monotonic()
+        try:
+            first_iter = iter(
+                _http_post_sse(
+                    self._stream_endpoint(),
+                    body,
+                    headers=self._headers(),
+                    provider=self.provider_name,
+                    timeout_s=self.timeout_s,
+                )
+            )
+            first_event = next(first_iter, None)
+        except _ProviderHTTPError as exc:
+            if exc.status_code != 400 or "thinkingConfig" not in body["generationConfig"]:
+                raise
+            body["generationConfig"].pop("thinkingConfig", None)
+            first_iter = iter(
+                _http_post_sse(
+                    self._stream_endpoint(),
+                    body,
+                    headers=self._headers(),
+                    provider=self.provider_name,
+                    timeout_s=self.timeout_s,
+                )
+            )
+            first_event = next(first_iter, None)
+
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[LLMToolCall] = []
+        usage = LLMUsage()
+        finish_raw = "STOP"
+
+        def _iter_all() -> Iterator[tuple[str | None, str]]:
+            if first_event is not None:
+                yield first_event
+            yield from first_iter
+
+        for _, raw_data in _iter_all():
+            stripped = raw_data.strip()
+            if not stripped:
+                continue
+            try:
+                data = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            usage_raw = data.get("usageMetadata")
+            if isinstance(usage_raw, dict):
+                usage = _make_usage(
+                    usage_raw.get("promptTokenCount"),
+                    usage_raw.get("candidatesTokenCount"),
+                    usage_raw.get("totalTokenCount"),
+                )
+            candidates = data.get("candidates") or []
+            if not candidates:
+                continue
+            cand0 = candidates[0]
+            if cand0.get("finishReason"):
+                finish_raw = str(cand0["finishReason"])
+            parts = (cand0.get("content") or {}).get("parts") or []
+            for part in parts:
+                if part.get("thought") is True:
+                    t = part.get("text")
+                    if t is not None and str(t):
+                        piece = str(t)
+                        thinking_parts.append(piece)
+                        yield LLMStreamChunk(kind="thinking_delta", delta=piece)
+                    continue
+                if "text" in part and part["text"] is not None and str(part["text"]):
+                    piece = str(part["text"])
+                    text_parts.append(piece)
+                    yield LLMStreamChunk(kind="text_delta", delta=piece)
+                if isinstance(part.get("functionCall"), dict):
+                    fc = part["functionCall"]
+                    args = fc.get("args")
+                    raw_sig = part.get("thoughtSignature")
+                    tc = LLMToolCall(
+                        call_id=str(fc.get("id") or f"gemini-call-{len(tool_calls) + 1}"),
+                        name=str(fc.get("name") or ""),
+                        arguments=args if isinstance(args, dict) else {},
+                        thought_signature=str(raw_sig) if raw_sig else None,
+                    )
+                    tool_calls.append(tc)
+                    yield LLMStreamChunk(kind="tool_call", tool_call=tc)
+
+        finish: Any = (
+            "tool_calls"
+            if tool_calls
+            else ("length" if finish_raw == "MAX_TOKENS" else "stop")
+        )
+        yield LLMStreamChunk(
+            kind="done",
+            response=LLMResponse(
+                content="".join(text_parts),
+                thinking="".join(thinking_parts),
+                tool_calls=tool_calls,
+                finish_reason=finish,
+                model=self.model_name,
+                provider=self.provider_name,
+                usage=usage,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            ),
+        )
+
 
 def create_llm_client(config: LLMProviderConfig) -> LLMClientPort:
     """Instantiate a concrete ``LLMClientPort`` from ``LLMProviderConfig``."""
@@ -898,15 +1388,19 @@ def create_llm_client_from_env() -> LLMClientPort | None:
             or os.environ.get("GEMINI_MODEL", "").strip()
             or "gemini-2.5-flash"
         )
-        return create_llm_client(
-            LLMProviderConfig(
-                provider="gemini",
-                api_key=api_key,
-                base_url=os.environ.get("LLM_BASE_URL", "").strip() or None,
-                model=model,
-                timeout_s=timeout_s,
-                max_tokens=max_tokens,
-            )
+        raw_thoughts = os.environ.get("LLM_INCLUDE_THOUGHTS", "").strip().lower()
+        include_thoughts: bool | None = None
+        if raw_thoughts in {"false", "0", "no"}:
+            include_thoughts = False
+        elif raw_thoughts in {"true", "1", "yes"}:
+            include_thoughts = True
+        return GeminiLLMProvider(
+            api_key=api_key,
+            model=model,
+            base_url=os.environ.get("LLM_BASE_URL", "").strip() or "https://generativelanguage.googleapis.com",
+            timeout_s=timeout_s,
+            max_tokens=max_tokens,
+            include_thoughts=include_thoughts,
         )
 
     return None

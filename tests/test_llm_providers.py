@@ -336,3 +336,170 @@ def test_gemini_parse_response_filters_thought_parts() -> None:
     )
     assert resp.content == '{"rationale":"ok","checklist_draft":[]}'
     assert "internal chain of thought" not in resp.content
+
+
+class _FakeSSEResp:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = [line.encode("utf-8") for line in lines]
+
+    def __iter__(self) -> Any:
+        return iter(self._lines)
+
+    def __enter__(self) -> _FakeSSEResp:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def test_gemini_stream_with_tools_thoughts_and_400_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    bodies: list[dict[str, Any]] = []
+    urls: list[str] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeSSEResp:
+        _ = timeout
+        urls.append(req.full_url)
+        body = json.loads(req.data.decode("utf-8"))
+        bodies.append(body)
+        if len(bodies) == 1:
+            assert body["generationConfig"]["thinkingConfig"] == {"includeThoughts": True}
+            raise HTTPError(req.full_url, 400, "thinkingConfig unsupported", {}, None)  # type: ignore[arg-type]
+        return _FakeSSEResp([
+            'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"Check incidents first."}]}}]}\n',
+            "\n",
+            'data: {"candidates":[{"content":{"parts":[{"text":"Đang "}]}}]}\n',
+            "\n",
+            'data: {"candidates":[{"content":{"parts":[{"text":"kiểm tra."},{"functionCall":{"id":"fc-1","name":"list_node_incidents","args":{"asset_ref":"node:a"}},"thoughtSignature":"sig-1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":8,"totalTokenCount":18}}\n',
+            "\n",
+        ])
+
+    monkeypatch.setattr(llm_mod, "urlopen", _fake_urlopen)
+    provider = GeminiLLMProvider(api_key="gem-key", model="gemini-2.5-flash")
+    chunks = list(provider.stream_with_tools([LLMMessage(role="user", content="check")], tools=[]))
+
+    assert urls[0].endswith(":streamGenerateContent?alt=sse")
+    assert "thinkingConfig" not in bodies[1]["generationConfig"]
+    assert [c.kind for c in chunks] == [
+        "thinking_delta",
+        "text_delta",
+        "text_delta",
+        "tool_call",
+        "done",
+    ]
+    assert chunks[0].delta == "Check incidents first."
+    assert chunks[3].tool_call is not None
+    assert chunks[3].tool_call.thought_signature == "sig-1"
+    done = chunks[-1].response
+    assert done is not None
+    assert done.content == "Đang kiểm tra."
+    assert done.thinking == "Check incidents first."
+    assert done.finish_reason == "tool_calls"
+    assert done.usage.total_tokens == 18
+
+
+def test_openai_compatible_stream_with_tools_and_stream_options_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeSSEResp:
+        _ = timeout
+        body = json.loads(req.data.decode("utf-8"))
+        bodies.append(body)
+        if "stream_options" in body:
+            raise HTTPError(req.full_url, 400, "stream_options unsupported", {}, None)  # type: ignore[arg-type]
+        return _FakeSSEResp([
+            ": keepalive\n",
+            "\n",
+            'data: {"model":"qwen3:8b","choices":[{"delta":{"reasoning_content":"Think..."}}]}\n',
+            "\n",
+            'data: {"choices":[{"delta":{"content":"Xin "}}]}\n',
+            "\n",
+            'data: {"choices":[{"delta":{"content":"chào"}}]}\n',
+            "\n",
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-9","function":{"name":"search_","arguments":"{\\"q\\":"}}]}}]}\n',
+            "\n",
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"knowledge","arguments":"\\"oom\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+            "\n",
+            'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}\n',
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        ])
+
+    monkeypatch.setattr(llm_mod, "urlopen", _fake_urlopen)
+    provider = OpenAICompatibleLLMProvider(base_url="http://localhost:11434/v1", model="qwen3:8b")
+    chunks = list(provider.stream_with_tools([LLMMessage(role="user", content="hi")], tools=[]))
+
+    assert "stream_options" not in bodies[1]
+    assert [c.kind for c in chunks] == [
+        "thinking_delta",
+        "text_delta",
+        "text_delta",
+        "tool_call",
+        "done",
+    ]
+    assert chunks[3].tool_call is not None
+    assert chunks[3].tool_call.call_id == "tc-9"
+    assert chunks[3].tool_call.name == "search_knowledge"
+    assert chunks[3].tool_call.arguments == {"q": "oom"}
+    done = chunks[-1].response
+    assert done is not None
+    assert done.content == "Xin chào"
+    assert done.thinking == "Think..."
+    assert done.usage.total_tokens == 18
+
+
+def test_anthropic_stream_with_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeSSEResp:
+        _ = (req, timeout)
+        return _FakeSSEResp([
+            "event: message_start\n",
+            'data: {"type":"message_start","message":{"model":"claude-sonnet-4","usage":{"input_tokens":15}}}\n',
+            "\n",
+            "event: content_block_start\n",
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}\n',
+            "\n",
+            "event: content_block_delta\n",
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Analyze CPU."}}\n',
+            "\n",
+            "event: content_block_stop\n",
+            'data: {"type":"content_block_stop","index":0}\n',
+            "\n",
+            "event: content_block_start\n",
+            'data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}\n',
+            "\n",
+            "event: content_block_delta\n",
+            'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking metrics."}}\n',
+            "\n",
+            "event: content_block_stop\n",
+            'data: {"type":"content_block_stop","index":1}\n',
+            "\n",
+            "event: content_block_start\n",
+            'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"query_metrics_catalog"}}\n',
+            "\n",
+            "event: content_block_delta\n",
+            'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"asset_refs\\": [\\"node:a\\"]}"}}\n',
+            "\n",
+            "event: content_block_stop\n",
+            'data: {"type":"content_block_stop","index":2}\n',
+            "\n",
+            "event: message_delta\n",
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}\n',
+            "\n",
+        ])
+
+    monkeypatch.setattr(llm_mod, "urlopen", _fake_urlopen)
+    provider = AnthropicLLMProvider(api_key="ant-key")
+    chunks = list(provider.stream_with_tools([LLMMessage(role="user", content="check")], tools=[]))
+
+    assert [c.kind for c in chunks] == ["thinking_delta", "text_delta", "tool_call", "done"]
+    assert chunks[2].tool_call is not None
+    assert chunks[2].tool_call.arguments == {"asset_refs": ["node:a"]}
+    done = chunks[-1].response
+    assert done is not None
+    assert done.model == "claude-sonnet-4"
+    assert done.thinking == "Analyze CPU."
+    assert done.content == "Checking metrics."
+    assert done.finish_reason == "tool_calls"
+    assert done.usage.total_tokens == 24

@@ -14,11 +14,53 @@ from ai_runtime.http_security import NoRedirectHandler
 _STDLIB_URLOPEN = urlopen
 
 
+def _format_http_error_detail(body_preview: str) -> str:
+    """Extract a concise, safe error detail snippet from an HTTP error body."""
+    text = (body_preview or "").strip()
+    if not text:
+        return ""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return " ".join(text.split())[:200]
+    if isinstance(payload, dict):
+        parts: list[str] = []
+        errors = payload.get("errors")
+        if isinstance(errors, list):
+            for err in errors[:3]:
+                if not isinstance(err, dict):
+                    continue
+                field = err.get("field")
+                field_str = (
+                    ".".join(str(f) for f in field)
+                    if isinstance(field, list)
+                    else str(field or "")
+                )
+                msg = str(err.get("message") or err.get("code") or "").strip()
+                if field_str and msg:
+                    parts.append(f"{field_str}: {msg}")
+                elif msg:
+                    parts.append(msg)
+        if parts:
+            return "; ".join(parts)[:200]
+        for key in ("detail", "title", "message"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:200]
+    return " ".join(text.split())[:200]
+
+
 class CoreBackendHTTPError(RuntimeError):
     """Raised when ``core-backend`` returns a non-2xx HTTP status."""
 
     def __init__(self, status_code: int, path: str, body_preview: str = "") -> None:
-        super().__init__(f"core-backend GET {path} HTTP {status_code}")
+        detail = _format_http_error_detail(body_preview)
+        message = (
+            f"core-backend GET {path} HTTP {status_code}: {detail}"
+            if detail
+            else f"core-backend GET {path} HTTP {status_code}"
+        )
+        super().__init__(message)
         self.status_code = status_code
         self.path = path
         self.body_preview = body_preview
@@ -77,9 +119,11 @@ class CoreBackendReadOnlyClient:
         *,
         asset_ref: str | None = None,
         status: str | None = None,
+        severity: str | None = None,
         from_iso: str | None = None,
         to_iso: str | None = None,
         search: str | None = None,
+        sort: str | None = None,
         page_size: int = 20,
     ) -> dict[str, Any]:
         return self._get(
@@ -87,9 +131,11 @@ class CoreBackendReadOnlyClient:
             {
                 "asset_ref": asset_ref,
                 "status": status,
+                "severity": severity,
                 "from": from_iso,
                 "to": to_iso,
                 "search": search,
+                "sort": sort,
                 "page_size": page_size,
             },
         )

@@ -85,8 +85,10 @@ class HarnessEventV1(BaseModel):
     event: Literal[
         "run_start",
         "turn_start",
+        "thinking.delta",
         "tool_start",
         "tool_end",
+        "answer.delta",
         "compaction",
         "turn_end",
         "run_end",
