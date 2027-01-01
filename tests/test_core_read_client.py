@@ -251,3 +251,159 @@ def test_registry_asset_scope_enforcement_ambiguity_upstream_error_and_non_asset
     assert rack_res.data["blast_radius"]["root_asset_ref"] == "rack:rack-hcm-a01"
     assert "get_asset:rack-hcm-a01" not in calls
     assert "get_blast_radius:rack:rack-hcm-a01" in calls
+
+
+def test_core_client_forwards_severity_and_sort_and_formats_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_urls: list[str] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeResp:
+        _ = timeout
+        seen_urls.append(req.full_url)
+        return _FakeResp({"data": [], "pagination": {}})
+
+    monkeypatch.setattr(core_client_mod, "urlopen", _fake_urlopen)
+    client = CoreBackendReadOnlyClient("http://core-backend:8080", service_token="tok-sre")
+
+    client.list_incidents(severity="CRITICAL", sort="opened_at_desc", page_size=100)
+    assert "severity=CRITICAL" in seen_urls[0]
+    assert "sort=opened_at_desc" in seen_urls[0]
+    assert "page_size=100" in seen_urls[0]
+
+    client.list_incidents(page_size=20)
+    assert "severity=" not in seen_urls[1]
+    assert "sort=" not in seen_urls[1]
+
+    err_with_json = core_client_mod.CoreBackendHTTPError(
+        400,
+        "/api/v1/internal/sre/incidents",
+        json.dumps(
+            {
+                "title": "Request validation failed",
+                "detail": "One or more request fields are invalid.",
+                "errors": [
+                    {
+                        "field": ["status"],
+                        "code": "INVALID_VALUE",
+                        "message": "Invalid option",
+                    }
+                ],
+            }
+        ),
+    )
+    assert "status: Invalid option" in str(err_with_json)
+    assert str(err_with_json).startswith(
+        "core-backend GET /api/v1/internal/sre/incidents HTTP 400: "
+    )
+
+    err_empty = core_client_mod.CoreBackendHTTPError(
+        502, "/api/v1/internal/sre/incidents", ""
+    )
+    assert str(err_empty) == "core-backend GET /api/v1/internal/sre/incidents HTTP 502"
+
+
+def test_registry_normalizes_incident_status_and_severity_filters() -> None:
+    recorded_calls: list[dict[str, Any]] = []
+    sample_incidents = [
+        {"incident_id": "inc-cand", "status": "CANDIDATE", "severity": "CRITICAL"},
+        {"incident_id": "inc-open", "status": "OPEN", "severity": "CRITICAL"},
+        {"incident_id": "inc-inv", "status": "INVESTIGATING", "severity": "CRITICAL"},
+        {"incident_id": "inc-rem", "status": "REMEDIATING", "severity": "CRITICAL"},
+        {"incident_id": "inc-ver", "status": "VERIFYING", "severity": "CRITICAL"},
+        {"incident_id": "inc-res", "status": "RESOLVED", "severity": "CRITICAL"},
+        {"incident_id": "inc-clo", "status": "CLOSED", "severity": "CRITICAL"},
+        {"incident_id": "inc-dis", "status": "DISMISSED", "severity": "CRITICAL"},
+    ]
+
+    class _FakeCore:
+        def search_assets(self, search: str, *, limit: int = 10) -> list[dict[str, Any]]:
+            _ = (search, limit)
+            return []
+
+        def list_incidents(
+            self,
+            *,
+            asset_ref: str | None = None,
+            status: str | None = None,
+            severity: str | None = None,
+            from_iso: str | None = None,
+            search: str | None = None,
+            sort: str | None = None,
+            page_size: int = 20,
+        ) -> dict[str, Any]:
+            recorded_calls.append(
+                {
+                    "asset_ref": asset_ref,
+                    "status": status,
+                    "severity": severity,
+                    "from_iso": from_iso,
+                    "search": search,
+                    "sort": sort,
+                    "page_size": page_size,
+                }
+            )
+            return {"data": list(sample_incidents)}
+
+    reg = build_default_sre_tool_registry(core_client=_FakeCore())  # type: ignore[arg-type]
+    ctx = ToolContextV1(
+        run_id="run-norm",
+        actor_id="u1",
+        actor_role="IT_ADMIN",
+        allowed_permissions=["incident:read"],
+        deadline_ts=time.monotonic() + 30.0,
+    )
+
+    active_res = reg.execute(
+        "c1",
+        "list_node_incidents",
+        {"status": "active", "severity": "critical", "days": 7},
+        ctx,
+        {},
+    )
+    assert active_res.ok is True
+    assert recorded_calls[-1]["status"] is None
+    assert recorded_calls[-1]["severity"] == "CRITICAL"
+    assert recorded_calls[-1]["page_size"] == 100
+    assert recorded_calls[-1]["sort"] == "opened_at_desc"
+    returned_ids = [item["incident_id"] for item in active_res.data["incidents"]]
+    assert returned_ids == ["inc-cand", "inc-open", "inc-inv", "inc-rem", "inc-ver"]
+
+    open_res = reg.execute(
+        "c2",
+        "list_node_incidents",
+        {"status": "open", "days": 7},
+        ctx,
+        {},
+    )
+    assert open_res.ok is True
+    assert recorded_calls[-1]["status"] == "OPEN"
+    assert recorded_calls[-1]["page_size"] == 25
+
+    multi_res = reg.execute(
+        "c3",
+        "list_node_incidents",
+        {"status": "open,investigating", "days": 7},
+        ctx,
+        {},
+    )
+    assert multi_res.ok is True
+    assert recorded_calls[-1]["status"] is None
+    assert [item["incident_id"] for item in multi_res.data["incidents"]] == [
+        "inc-open",
+        "inc-inv",
+    ]
+
+    calls_before_invalid = len(recorded_calls)
+    bad_status = reg.execute(
+        "c4", "list_node_incidents", {"status": "bogus"}, ctx, {}
+    )
+    assert bad_status.ok is False
+    assert bad_status.error_code == "INVALID_ARGS"
+
+    bad_severity = reg.execute(
+        "c5", "list_node_incidents", {"severity": "sev0"}, ctx, {}
+    )
+    assert bad_severity.ok is False
+    assert bad_severity.error_code == "INVALID_ARGS"
+    assert len(recorded_calls) == calls_before_invalid
