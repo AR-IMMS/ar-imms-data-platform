@@ -235,6 +235,12 @@ class KnowledgeIndexer:
             f"Root cause: {case.confirmed_root_cause}\n{steps_text}"
         )
         dense, sp_idx, sp_val = self.embedder.embed(embed_text)
+        normalized_asset = case.asset_type.strip().upper()
+        asset_types = (
+            ["NODE", "SERVER"]
+            if normalized_asset in {"NODE", "SERVER"}
+            else [normalized_asset]
+        )
         payload = {
             **case.model_dump(by_alias=True),
             "doc_id": doc_id,
@@ -242,7 +248,7 @@ class KnowledgeIndexer:
             "title": f"Verified Incident {case.incident_id}: {case.confirmed_root_cause}",
             "section": "Verified Remediation",
             "domain": case.domain,
-            "asset_types": [case.asset_type.upper()],
+            "asset_types": asset_types,
             "services": [case.service] if case.service else [],
             "text": f"Symptoms: {case.symptoms_summary}\nRoot cause: {case.confirmed_root_cause}\n{steps_text}",
             "source_uri": f"case://{case.incident_id}",

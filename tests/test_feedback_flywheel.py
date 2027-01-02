@@ -9,6 +9,7 @@ from contracts.v1 import IncidentCaseV1, OperatorFeedbackV1
 from knowledge.feedback_consumer import (
     FEEDBACK_EVENT_TYPE,
     FeedbackFlywheelConsumer,
+    build_incident_context_resolver,
     parse_feedback_event,
 )
 from knowledge.indexer import KnowledgeIndexer
@@ -272,3 +273,199 @@ async def test_subscribe_feedback_nats_uses_jetstream_durable_consumer_and_acks(
         assert transient_msg.naked is True and transient_msg.termed is False and transient_msg.acked is False
     finally:
         consumer.handle_event = orig_handle  # type: ignore[method-assign]
+
+
+def test_build_incident_context_resolver_parses_sre_incident_detail():
+    class _StubCore:
+        def get_incident(self, incident_id: str) -> dict:
+            assert incident_id == "inc-ctx-1"
+            return {
+                "incident_id": "inc-ctx-1",
+                "title": "PostgreSQL connection pool exhausted on db-01",
+                "severity": "high",
+                "status": "RESOLVED",
+                "rack_id": "rack-a01",
+                "opened_at": "2027-01-01T10:00:00Z",
+                "updated_at": "2027-01-01T10:45:00Z",
+                "resolution_summary": "Terminated idle-in-transaction PIDs",
+                "alerts": [
+                    {
+                        "rule_uid": "pg-conn-high",
+                        "signal_class": "metric",
+                        "labels": {
+                            "alertname": "PostgresTooManyClients",
+                            "service_name": "postgres",
+                        },
+                    },
+                    {
+                        "rule_uid": "pg-conn-high",
+                        "signal_class": "metric",
+                        "labels": {"alertname": "PostgresTooManyClients"},
+                    },
+                ],
+            }
+
+    resolver = build_incident_context_resolver(_StubCore(), env="prod")
+    ctx = resolver("inc-ctx-1")
+
+    assert ctx["env"] == "prod"
+    assert ctx["rack_zone"] == "rack-a01"
+    assert ctx["service"] == "postgres"
+    assert ctx["resolution_time_minutes"] == 45
+    assert "[HIGH] PostgreSQL connection pool exhausted on db-01" in ctx["symptoms_summary"]
+    assert "PostgresTooManyClients (metric)" in ctx["symptoms_summary"]
+    assert ctx["symptoms_summary"].count("PostgresTooManyClients") == 1
+    assert "Resolution: Terminated idle-in-transaction PIDs" in ctx["symptoms_summary"]
+
+
+def test_context_resolver_enriches_symptoms_when_notes_missing_and_indexes_retrievably():
+    client = QdrantClient(location=":memory:")
+    indexer = KnowledgeIndexer(client=client)
+    retriever = KnowledgeRetriever(client=client)
+
+    class _StubCore:
+        def get_incident(self, _incident_id: str) -> dict:
+            return {
+                "title": "NVMe queue timeout causing read-only remount",
+                "severity": "critical",
+                "status": "CLOSED",
+                "rack_id": "rack-s02",
+                "opened_at": "2027-01-01T08:00:00Z",
+                "updated_at": "2027-01-01T09:10:00Z",
+                "alerts": [
+                    {
+                        "signal_class": "log",
+                        "labels": {"alertname": "NvmeReadOnlyFS", "service": "storage-node"},
+                    }
+                ],
+            }
+
+    consumer = FeedbackFlywheelConsumer(
+        indexer=indexer,
+        context_resolver=build_incident_context_resolver(_StubCore()),
+    )
+    outcome = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-nvme-1",
+                "label": "accurate",
+                "asset_type": "STORAGE",
+                "confirmed_root_cause": "Faulty NVMe controller lane",
+                "effective_steps": ["Drain workload", "Replace NVMe drive"],
+                "verified_by_engineer": True,
+                "notes": None,
+                "submitted_at": "2027-01-01T09:15:00Z",
+            }
+        )
+    )
+
+    assert outcome.indexed is True
+    assert outcome.case is not None
+    assert "NVMe queue timeout causing read-only remount" in outcome.case.symptoms_summary
+    assert "NvmeReadOnlyFS (log)" in outcome.case.symptoms_summary
+    assert outcome.case.rack_zone == "rack-s02"
+    assert outcome.case.service == "storage-node"
+    assert outcome.case.resolution_time_minutes == 70
+
+    hits = retriever.search(
+        query="NVMe queue timeout read-only remount",
+        collection="incident_cases",
+        asset_type="STORAGE",
+        limit=3,
+    )
+    assert len(hits) == 1
+    assert hits[0]["incident_id"] == "inc-nvme-1"
+
+
+def test_context_resolver_merges_notes_without_duplication_and_degrades_on_error():
+    consumer, _, _, _ = _make_consumer()
+    consumer.context_resolver = lambda _id: {
+        "symptoms_summary": "[HIGH] High CPU load on edge-01. Alerts: CpuSat (metric)",
+    }
+
+    merged = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-merge-1",
+                "label": "accurate",
+                "confirmed_root_cause": "Runaway exporter loop",
+                "effective_steps": ["Restart exporter"],
+                "verified_by_engineer": True,
+                "notes": "Triggered right after config push",
+                "submitted_at": "2027-01-01T12:00:00Z",
+            }
+        )
+    )
+    assert merged.case is not None
+    assert (
+        merged.case.symptoms_summary
+        == "[HIGH] High CPU load on edge-01. Alerts: CpuSat (metric) | Engineer notes: Triggered right after config push"
+    )
+
+    deduped = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-dedup-1",
+                "label": "accurate",
+                "confirmed_root_cause": "Runaway exporter loop",
+                "effective_steps": ["Restart exporter"],
+                "verified_by_engineer": True,
+                "notes": "High CPU load on edge-01",
+                "submitted_at": "2027-01-01T12:05:00Z",
+            }
+        )
+    )
+    assert deduped.case is not None
+    assert "Engineer notes:" not in deduped.case.symptoms_summary
+
+    def _boom(_id: str) -> dict:
+        raise RuntimeError("core-backend timeout")
+
+    consumer.context_resolver = _boom
+    degraded = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-degrade-1",
+                "label": "accurate",
+                "confirmed_root_cause": "NIC flap",
+                "effective_steps": ["Swap SFP module"],
+                "verified_by_engineer": True,
+                "notes": "Fallback engineer note",
+                "submitted_at": "2027-01-01T12:10:00Z",
+            }
+        )
+    )
+    assert degraded.indexed is True
+    assert degraded.case is not None
+    assert degraded.case.symptoms_summary == "Fallback engineer note"
+
+
+def test_feedback_node_general_case_matches_server_asset_and_specific_domain_filters():
+    """Core-backend emits asset_type=NODE & domain=general; queries may ask SERVER/ASSET/storage."""
+    consumer, _, retriever, _ = _make_consumer()
+    outcome = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-alias-1",
+                "label": "accurate",
+                "asset_type": "NODE",
+                "confirmed_root_cause": "Disk IOPS saturation during compaction",
+                "effective_steps": ["Throttle compaction concurrency"],
+                "verified_by_engineer": True,
+                "notes": "High disk await latency on node-01",
+                "submitted_at": "2027-01-01T13:00:00Z",
+            }
+        )
+    )
+    assert outcome.indexed is True
+
+    for query_asset in ("NODE", "SERVER", "ASSET"):
+        hits = retriever.search(
+            query="disk IOPS saturation compaction latency",
+            collection="incident_cases",
+            asset_type=query_asset,
+            domain="storage",
+            limit=3,
+        )
+        assert len(hits) == 1, f"Expected hit for asset_type={query_asset}, domain=storage"
+        assert hits[0]["incident_id"] == "inc-alias-1"

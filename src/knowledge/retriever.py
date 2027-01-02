@@ -82,19 +82,39 @@ class KnowledgeRetriever:
 
         must_conditions: list[models.Condition] = []
         if asset_type:
+            asset_val = asset_type.strip().upper()
+            if asset_val == "ASSET":
+                asset_val = "NODE"
             must_conditions.append(
                 models.FieldCondition(
                     key="asset_types",
-                    match=models.MatchValue(value=asset_type.upper()),
+                    match=models.MatchValue(value=asset_val),
                 )
             )
         if domain:
-            must_conditions.append(
-                models.FieldCondition(
-                    key="domain",
-                    match=models.MatchValue(value=domain.strip().lower()),
+            domain_val = domain.strip().lower()
+            if collection == "incident_cases" and domain_val != "general":
+                must_conditions.append(
+                    models.Filter(
+                        should=[
+                            models.FieldCondition(
+                                key="domain",
+                                match=models.MatchValue(value=domain_val),
+                            ),
+                            models.FieldCondition(
+                                key="domain",
+                                match=models.MatchValue(value="general"),
+                            ),
+                        ]
+                    )
                 )
-            )
+            else:
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="domain",
+                        match=models.MatchValue(value=domain_val),
+                    )
+                )
         if service:
             must_conditions.append(
                 models.Filter(
