@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ai_runtime.harness.hooks import redact_secrets
+from ai_runtime.harness.prompts import build_system_prompt, sanitize_mermaid_blocks
 from ai_runtime.harness.registry import ToolRegistry
 from contracts.common import EvidenceRef
 from contracts.v1 import (
@@ -212,6 +213,18 @@ def _summarize_tool_result(tool_name: str, res: ToolResultV1) -> str:
             return "Không tìm thấy runbook đủ độ tin cậy"
         count = len(citations) if isinstance(citations, list) else 0
         return f"Tìm thấy {count} nguồn runbook/case liên quan"
+
+    if tool_name == "list_maintenance_activities" and isinstance(data, dict):
+        items = data.get("activities")
+        count = len(items) if isinstance(items, list) else 0
+        return f"Tìm thấy {count} hoạt động bảo trì"
+
+    if tool_name == "list_maintenance_windows" and isinstance(data, dict):
+        windows = data.get("windows")
+        freezes = data.get("active_change_freezes")
+        wc = len(windows) if isinstance(windows, list) else 0
+        fc = len(freezes) if isinstance(freezes, list) else 0
+        return f"Tìm thấy {wc} cửa sổ bảo trì, {fc} change freeze"
 
     if tool_name == "search_web" and isinstance(data, dict):
         results = data.get("results")
@@ -417,7 +430,9 @@ class SreAgentHarness:
                 start_ts=start_ts,
             )
 
-        messages: list[LLMMessage] = [LLMMessage(role="system", content=_system_prompt(intent, context))]
+        messages: list[LLMMessage] = [
+            LLMMessage(role="system", content=build_system_prompt(intent, context, req.message))
+        ]
         for hist in req.history[-8:]:
             messages.append(LLMMessage(role=hist.role, content=hist.content))
         messages.append(LLMMessage(role="user", content=req.message))
@@ -600,6 +615,7 @@ class SreAgentHarness:
                 final_answer = "Không đủ dữ liệu hoặc bằng chứng để trả lời câu hỏi này."
                 status = "abstain"
 
+        final_answer = sanitize_mermaid_blocks(final_answer)
         stop_decision = _make_stop(stop_reason, turns_used)
         _record_step("finalize", f"Finished status={status} reason={stop_reason}")
         _emit("run_end", "Hoàn tất.", {"status": status, "stop_reason": stop_reason})

@@ -166,3 +166,65 @@ class CoreBackendReadOnlyClient:
             {"asset_ref": asset_ref, "depth": depth},
         )
         return _unwrap_data(raw)
+
+    def list_maintenance_activities(
+        self,
+        *,
+        asset_id: str | None = None,
+        incident_id: str | None = None,
+        status: str | None = None,
+        lookback_days: int = 30,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        return self._get(
+            "/api/v1/internal/sre/maintenance-activities",
+            {
+                "asset_id": asset_id,
+                "incident_id": incident_id,
+                "status": status,
+                "lookback_days": max(1, min(90, int(lookback_days))),
+                "page_size": max(1, min(25, int(page_size))),
+            },
+        )
+
+    def list_scheduling_windows(
+        self,
+        *,
+        asset_id: str | None = None,
+        rack_id: str | None = None,
+        site_id: str | None = None,
+        status: str | None = None,
+        from_utc: str | None = None,
+        to_utc: str | None = None,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        return self._get(
+            "/api/v1/internal/sre/scheduling/windows",
+            {
+                "asset_id": asset_id,
+                "rack_id": rack_id,
+                "site_id": site_id,
+                "status": status,
+                "from_utc": from_utc,
+                "to_utc": to_utc,
+                "page_size": max(1, min(25, int(page_size))),
+            },
+        )
+
+    def list_change_freezes(
+        self,
+        *,
+        status: str = "ACTIVE",
+        from_utc: str | None = None,
+        to_utc: str | None = None,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        return self._get(
+            "/api/v1/internal/sre/scheduling/change-freezes",
+            {
+                "status": status,
+                "from_utc": from_utc,
+                "to_utc": to_utc,
+                "page_size": max(1, min(20, int(page_size))),
+            },
+        )

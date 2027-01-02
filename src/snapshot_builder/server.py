@@ -22,6 +22,10 @@ from ai_runtime.harness import (
     build_default_sre_tool_registry,
 )
 from ai_runtime.llm import create_llm_client_from_env
+from ai_runtime.web_search import (
+    WebSearchProviderPort,
+    create_web_search_provider_from_env,
+)
 from contracts.common import EvidenceRef
 from contracts.v1 import (
     AssetGraphNodeV1,
@@ -91,6 +95,7 @@ def _build_tool_registry_from_env(
     snapshot_provider: StoreBackedSnapshotProvider,
     retriever: KnowledgeRetriever | None,
     core_client: CoreBackendReadOnlyClient | None,
+    web_search_provider: WebSearchProviderPort | None = None,
 ) -> ToolRegistry:
     """Wire LGTM read-only clients into the default SRE harness ToolRegistry."""
     builder = snapshot_provider.builder
@@ -188,6 +193,7 @@ def _build_tool_registry_from_env(
         metrics_query_fn=metrics_query_fn,
         logs_query_fn=logs_query_fn,
         traces_query_fn=traces_query_fn,
+        web_search_provider=web_search_provider,
     )
 
 
@@ -258,10 +264,12 @@ _CORE_BASE_URL = (
     or os.environ.get("CORE_CALLBACK_BASE_URL", "").strip()
 )
 _CORE_CLIENT = CoreBackendReadOnlyClient(_CORE_BASE_URL) if _CORE_BASE_URL else None
+_WEB_SEARCH_PROVIDER = create_web_search_provider_from_env()
 _TOOL_REGISTRY = _build_tool_registry_from_env(
     _SNAPSHOT_PROVIDER,
     _RETRIEVER,
     _CORE_CLIENT,
+    web_search_provider=_WEB_SEARCH_PROVIDER,
 )
 
 
@@ -342,5 +350,6 @@ app = create_app(
     drift_store=_DRIFT_STORE,
     core_client=_CORE_CLIENT,
     tool_registry=_TOOL_REGISTRY,
+    web_search_provider=_WEB_SEARCH_PROVIDER,
     lifespan=_lifespan,
 )
