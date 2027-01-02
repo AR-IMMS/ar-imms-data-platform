@@ -8,6 +8,7 @@ unverified feedback is counted for drift monitoring and rejected from indexing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -438,7 +439,7 @@ async def subscribe_feedback_nats(
     async def _on_message(msg: Any) -> None:
         try:
             decoded = json.loads(msg.data.decode("utf-8"))
-            outcome = consumer.handle_event(decoded)
+            outcome = await asyncio.to_thread(consumer.handle_event, decoded)
             logger.info(
                 "Processed feedback incident=%s label=%s indexed=%s reason=%s",
                 outcome.incident_id,

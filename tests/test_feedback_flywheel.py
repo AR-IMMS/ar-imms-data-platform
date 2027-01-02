@@ -438,3 +438,34 @@ def test_context_resolver_merges_notes_without_duplication_and_degrades_on_error
     assert degraded.indexed is True
     assert degraded.case is not None
     assert degraded.case.symptoms_summary == "Fallback engineer note"
+
+
+def test_feedback_node_general_case_matches_server_asset_and_specific_domain_filters():
+    """Core-backend emits asset_type=NODE & domain=general; queries may ask SERVER/ASSET/storage."""
+    consumer, _, retriever, _ = _make_consumer()
+    outcome = consumer.handle_event(
+        _envelope(
+            {
+                "incident_id": "inc-alias-1",
+                "label": "accurate",
+                "asset_type": "NODE",
+                "confirmed_root_cause": "Disk IOPS saturation during compaction",
+                "effective_steps": ["Throttle compaction concurrency"],
+                "verified_by_engineer": True,
+                "notes": "High disk await latency on node-01",
+                "submitted_at": "2027-01-01T13:00:00Z",
+            }
+        )
+    )
+    assert outcome.indexed is True
+
+    for query_asset in ("NODE", "SERVER", "ASSET"):
+        hits = retriever.search(
+            query="disk IOPS saturation compaction latency",
+            collection="incident_cases",
+            asset_type=query_asset,
+            domain="storage",
+            limit=3,
+        )
+        assert len(hits) == 1, f"Expected hit for asset_type={query_asset}, domain=storage"
+        assert hits[0]["incident_id"] == "inc-alias-1"
