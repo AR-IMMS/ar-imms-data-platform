@@ -1110,7 +1110,7 @@ def build_default_sre_tool_registry(
                 },
             },
             handler=_search_web,
-            policy=ToolPolicyV1(max_calls_per_run=3, timeout_s=10.0),
+            policy=ToolPolicyV1(max_calls_per_run=3, timeout_s=25.0),
         )
     if rca_fn is not None:
         reg.register(

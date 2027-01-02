@@ -429,3 +429,26 @@ def test_gemini_grounding_provider_header_payload_and_secret_free_error(monkeypa
         assert "HTTP 429" in str(exc)
         assert secret not in str(exc)
 
+
+def test_snapshot_builder_server_wires_web_search_tool() -> None:
+    from types import SimpleNamespace
+
+    from snapshot_builder.server import _build_tool_registry_from_env
+
+    fake_snapshot = SimpleNamespace(builder=SimpleNamespace())
+    reg_with = _build_tool_registry_from_env(
+        fake_snapshot,  # type: ignore[arg-type]
+        retriever=None,
+        core_client=None,
+        web_search_provider=_FakeWebSearchProvider([]),
+    )
+    assert "search_web" in {s.name for s in reg_with.specs()}
+
+    reg_without = _build_tool_registry_from_env(
+        fake_snapshot,  # type: ignore[arg-type]
+        retriever=None,
+        core_client=None,
+        web_search_provider=None,
+    )
+    assert "search_web" not in {s.name for s in reg_without.specs()}
+
