@@ -9,7 +9,10 @@ from contracts.v1 import IncidentCaseV1, OperatorFeedbackV1
 from knowledge.feedback_consumer import (
     FEEDBACK_EVENT_TYPE,
     FeedbackFlywheelConsumer,
+    InMemoryDriftStore,
+    MongoDriftStore,
     build_incident_context_resolver,
+    infer_knowledge_domain,
     parse_feedback_event,
 )
 from knowledge.indexer import KnowledgeIndexer
@@ -469,3 +472,89 @@ def test_feedback_node_general_case_matches_server_asset_and_specific_domain_fil
         )
         assert len(hits) == 1, f"Expected hit for asset_type={query_asset}, domain=storage"
         assert hits[0]["incident_id"] == "inc-alias-1"
+
+
+def test_infer_knowledge_domain_covers_all_9_domains_and_general():
+    assert infer_knowledge_domain("CRAC inlet temperature 35C rack cooling fan dead", asset_type="RACK") == "thermal_power"
+    assert infer_knowledge_domain("NVMe timeout remounted read-only EROFS inode ENOSPC", asset_type="STORAGE") == "storage"
+    assert infer_knowledge_domain("PostgreSQL too many clients connection pool lock wait", asset_type="DATABASE") == "database"
+    assert infer_knowledge_domain("CoreDNS SERVFAIL rx_dropped TCP retransmit", asset_type="NETWORK") == "network"
+    assert infer_knowledge_domain("Container OOMKilled exit 137 crashloop pod", asset_type="WORKLOAD") == "container"
+    assert infer_knowledge_domain("TLS x509 certificate expired 401 unauthorized token revoked", asset_type="SECURITY") == "security"
+    assert infer_knowledge_domain("Canary rollout regression after bad config deploy", asset_type="WORKLOAD") == "deployment_change"
+    assert infer_knowledge_domain("Stale missing telemetry collector gap heartbeat absent", asset_type="NODE") == "observability"
+    assert infer_knowledge_domain("High CPU load average scheduler throttling runaway process", asset_type="NODE") == "compute"
+    assert infer_knowledge_domain("Unusual ticket note with no matching signal", asset_type="NODE") == "general"
+
+
+def test_drift_stores_deduplicate_by_event_id():
+    mem = InMemoryDriftStore()
+    mem.record(label="accurate", verified=True, indexed=True, incident_id="inc-1", event_id="ev-dup-1")
+    mem.record(label="accurate", verified=True, indexed=True, incident_id="inc-1", event_id="ev-dup-1")
+    mem.record(label="wrong_rca", verified=False, indexed=False, incident_id="inc-2", event_id="ev-dup-2")
+    assert mem.snapshot()["accurate"] == 1
+    assert mem.snapshot()["indexed_total"] == 1
+    assert mem.snapshot()["wrong_rca"] == 1
+
+    class _DupErr(Exception):
+        code = 11000
+
+    class _FakeDedupCol:
+        def __init__(self) -> None:
+            self.ids: set[str] = set()
+
+        def create_index(self, *_args, **_kwargs) -> None:
+            return None
+
+        def insert_one(self, doc: dict) -> None:
+            if doc["_id"] in self.ids:
+                raise _DupErr("E11000 duplicate key error")
+            self.ids.add(doc["_id"])
+
+    class _FakeCounterCol:
+        def __init__(self) -> None:
+            self.doc: dict[str, int] = {}
+
+        def update_one(self, _flt: dict, update: dict, upsert: bool = False) -> None:
+            _ = upsert
+            for k, v in update.get("$inc", {}).items():
+                self.doc[k] = self.doc.get(k, 0) + v
+
+        def find_one(self, _flt: dict) -> dict[str, int]:
+            return dict(self.doc)
+
+    counter_col = _FakeCounterCol()
+    dedup_col = _FakeDedupCol()
+
+    class _FakeClient:
+        def __getitem__(self, _db: str) -> dict:
+            return {
+                "ai_feedback_drift_counters": counter_col,
+                "ai_feedback_drift_events": dedup_col,
+            }
+
+    mongo = MongoDriftStore("mongodb://unused", client=_FakeClient())
+    mongo.record(label="accurate", verified=True, indexed=True, incident_id="inc-1", event_id="ev-m-1")
+    mongo.record(label="accurate", verified=True, indexed=True, incident_id="inc-1", event_id="ev-m-1")
+    snap = mongo.snapshot()
+    assert snap["accurate"] == 1
+    assert snap["verified_total"] == 1
+    assert snap["indexed_total"] == 1
+
+    consumer, _, retriever, _ = _make_consumer()
+    consumer.drift_store = mongo
+    consumer.handle_event(
+        _envelope({
+            "incident_id": "inc-dom-1",
+            "label": "accurate",
+            "asset_type": "NODE",
+            "confirmed_root_cause": "PostgreSQL connection pool exhausted by deadlock",
+            "effective_steps": ["Terminate idle transactions"],
+            "verified_by_engineer": True,
+            "notes": "Too many clients on db-01",
+            "submitted_at": "2027-01-02T10:00:00Z",
+        })
+    )
+    hits = retriever.search(query="PostgreSQL deadlock", collection="incident_cases", domain="database", limit=2)
+    assert len(hits) == 1
+    assert hits[0]["domain"] == "database"

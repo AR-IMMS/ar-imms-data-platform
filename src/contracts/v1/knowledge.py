@@ -122,6 +122,7 @@ class DriftStorePort(Protocol):
         indexed: bool,
         incident_id: str,
         domain: str = "general",
+        event_id: str | None = None,
     ) -> None: ...
 
     def snapshot(self) -> dict[str, int]: ...
