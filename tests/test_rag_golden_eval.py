@@ -75,3 +75,98 @@ def test_golden_rag_and_intent_thresholds() -> None:
     assert result.intent_accuracy >= 0.90, f"Low intent accuracy: {result.to_dict()}"
     assert result.abstain_precision >= 0.80, f"Low abstain precision: {result.to_dict()}"
     assert result.abstain_recall >= 0.75, f"Low abstain recall: {result.to_dict()}"
+
+
+def test_hard_golden_set_and_distractors_schema() -> None:
+    from collections import Counter
+
+    from eval.golden.rag_chat_benchmark import (
+        render_benchmark_markdown,
+        run_offline_benchmark,
+    )
+
+    hard_path = REPO_ROOT / "definitions" / "eval" / "golden_rag_chat_hard_v1.json"
+    dist_path = REPO_ROOT / "definitions" / "eval" / "distractor_cases_v1.json"
+
+    hard_items = json.loads(hard_path.read_text(encoding="utf-8"))
+    dist_items = json.loads(dist_path.read_text(encoding="utf-8"))
+    assert len(hard_items) == 72
+    assert len(dist_items) == 10
+
+    known_ids: set[str] = set()
+    for md in RUNBOOKS_DIR.glob("*.md"):
+        for line in md.read_text(encoding="utf-8").splitlines()[:20]:
+            if line.startswith("doc_id:"):
+                known_ids.add(line.split(":", 1)[1].strip())
+                break
+    for raw in json.loads(SYNTHETIC_CASES_PATH.read_text(encoding="utf-8")):
+        known_ids.add(f"case:{raw['incident_id']}")
+
+    dist_ids = set()
+    for raw in dist_items:
+        case = IncidentCaseV1.model_validate(raw)
+        assert case.verified_by_engineer is True
+        assert case.incident_id not in dist_ids
+        dist_ids.add(case.incident_id)
+
+    valid_intents = {
+        "runbook_guidance",
+        "incident_investigation",
+        "incident_history",
+        "metric_health_check",
+        "topology_impact",
+        "general_qa",
+    }
+    cats = Counter()
+    for item in hard_items:
+        cats[item["category"]] += 1
+        assert item["expected_intent"] in valid_intents
+        for doc_id in item["expected_doc_ids"]:
+            assert doc_id in known_ids, f"Unknown doc_id {doc_id} in {item['id']}"
+
+    assert cats == {
+        "hard_abstain": 10,
+        "write_refusal": 6,
+        "raw_log_mixed": 20,
+        "multi_cause": 16,
+        "standard_dc": 20,
+    }
+
+    report = run_offline_benchmark(
+        suite="hard",
+        runbooks_dir=RUNBOOKS_DIR,
+        synthetic_cases_path=SYNTHETIC_CASES_PATH,
+        golden_path=hard_path,
+        distractor_cases_path=dist_path,
+    )
+    assert report["total_cases"] == 72
+    md = render_benchmark_markdown(report)
+    assert "# RAG & Chat Benchmark Report" in md
+    assert "recall_at_3" in md
+
+
+def test_flywheel_export_only_exports_verified_cases(tmp_path: Path) -> None:
+    from eval.golden.flywheel_export import export_verified_cases
+
+    client = QdrantClient(":memory:")
+    indexer = KnowledgeIndexer(client=client)
+    case = IncidentCaseV1(
+        incident_id="inc-exp-1",
+        asset_type="NODE",
+        domain="thermal_power",
+        symptoms_summary="Rack A-04 CRAC inlet temp 36C",
+        confirmed_root_cause="Clogged dust filter and failed fan",
+        effective_steps=["Clean dust filter", "Replace chassis fan"],
+        verified_by_engineer=True,
+    )
+    indexer.index_incident_case(case, collection="incident_cases")
+
+    summary = export_verified_cases(client=client, collection="incident_cases", out_dir=tmp_path)
+    assert summary["exported_cases"] == 1
+    assert summary["candidates_written"] == 1
+    exported = json.loads((tmp_path / "verified_incident_cases.json").read_text(encoding="utf-8"))
+    assert exported[0]["incident_id"] == "inc-exp-1"
+    assert exported[0]["domain"] == "thermal_power"
+    cands = json.loads((tmp_path / "golden_candidates.json").read_text(encoding="utf-8"))
+    assert cands[0]["expected_doc_ids"] == ["case:inc-exp-1"]
+    assert cands[0]["needs_human_review"] is True
