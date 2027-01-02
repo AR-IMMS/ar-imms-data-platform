@@ -13,10 +13,15 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from contracts.v1 import DriftStorePort, IncidentCaseV1, OperatorFeedbackV1
+from contracts.v1 import (
+    DriftStorePort,
+    IncidentCaseV1,
+    KnowledgeDomain,
+    OperatorFeedbackV1,
+)
 from knowledge.flywheel import promote_verified_incident
 from knowledge.indexer import KnowledgeIndexer
 
@@ -25,6 +30,156 @@ logger = logging.getLogger(__name__)
 FEEDBACK_NATS_SUBJECT = "incidents.feedback.submitted.v1"
 FEEDBACK_EVENT_TYPE = "incidents.feedback.submitted"
 DEFAULT_DRIFT_COLLECTION = "ai_feedback_drift_counters"
+DEFAULT_DRIFT_DEDUP_COLLECTION = "ai_feedback_drift_events"
+_VALID_KNOWLEDGE_DOMAINS: frozenset[str] = frozenset({
+    "compute",
+    "storage",
+    "network",
+    "database",
+    "container",
+    "thermal_power",
+    "security",
+    "deployment_change",
+    "observability",
+    "general",
+})
+_DOMAIN_KEYWORDS: dict[KnowledgeDomain, tuple[str, ...]] = {
+    "thermal_power": (
+        "crac",
+        "inlet",
+        "thermal",
+        "cooling",
+        "pdu",
+        "fan",
+        "ups",
+        "overheat",
+        "temperature",
+        "nhiệt độ",
+        "quạt",
+        "lọc bụi",
+    ),
+    "storage": (
+        "nvme",
+        "disk",
+        "inode",
+        "enospc",
+        "erofs",
+        "filesystem",
+        "iops",
+        "read-only",
+        "readonly",
+        "ext4",
+        "no space left",
+    ),
+    "database": (
+        "postgres",
+        "postgresql",
+        "mongodb",
+        "redis",
+        "oplog",
+        "deadlock",
+        "maxmemory",
+        "evict",
+        "too many clients",
+        "connection pool",
+        "replication lag",
+        "lock wait",
+    ),
+    "network": (
+        "dns",
+        "coredns",
+        "servfail",
+        "packet drop",
+        "rx_dropped",
+        "retransmit",
+        "bgp",
+        "nic",
+        "flap",
+        "sfp",
+        "connection reset",
+    ),
+    "container": (
+        "oomkilled",
+        "exit 137",
+        "exit code 137",
+        "container",
+        "pod",
+        "crashloop",
+        "cgroup",
+        "docker",
+        "kubernetes",
+    ),
+    "security": (
+        "tls",
+        "x509",
+        "cert",
+        "certificate",
+        "401",
+        "unauthorized",
+        "token revoked",
+        "auth",
+        "handshake",
+    ),
+    "deployment_change": (
+        "rollout",
+        "deploy",
+        "canary",
+        "regression",
+        "bad config",
+        "config push",
+        "release",
+    ),
+    "observability": (
+        "telemetry",
+        "heartbeat",
+        "scrape",
+        "collector gap",
+        "otlp",
+        "stale",
+        "exporter",
+        "missing metric",
+    ),
+    "compute": (
+        "cpu",
+        "load average",
+        "scheduler throttling",
+        "runaway process",
+        "saturation",
+    ),
+}
+
+
+def infer_knowledge_domain(
+    text: str,
+    *,
+    asset_type: str | None = None,
+    service: str | None = None,
+) -> KnowledgeDomain:
+    """Deterministically classify an incident case into a canonical ``KnowledgeDomain``."""
+    haystack = f"{text} {service or ''}".lower()
+    asset_upper = (asset_type or "").strip().upper()
+    scores: dict[KnowledgeDomain, int] = {}
+    for domain, keywords in _DOMAIN_KEYWORDS.items():
+        score = sum(1 for kw in keywords if kw in haystack)
+        if score > 0:
+            scores[domain] = score
+
+    if asset_upper in {"COOLING", "PDU"} and scores.get("thermal_power", 0) > 0:
+        scores["thermal_power"] += 2
+    elif asset_upper == "RACK" and any(k in haystack for k in ("thermal", "fan", "temp", "inlet", "crac", "nhiệt", "quạt")):
+        scores["thermal_power"] = scores.get("thermal_power", 0) + 2
+    elif asset_upper == "STORAGE":
+        scores["storage"] = scores.get("storage", 0) + 1
+    elif asset_upper == "DATABASE":
+        scores["database"] = scores.get("database", 0) + 1
+    elif asset_upper == "NETWORK":
+        scores["network"] = scores.get("network", 0) + 1
+    elif asset_upper == "SECURITY":
+        scores["security"] = scores.get("security", 0) + 1
+
+    if not scores:
+        return "general"
+    return max(scores.items(), key=lambda item: item[1])[0]
 
 GoldenArchiveCallback = Callable[[OperatorFeedbackV1, IncidentCaseV1], None]
 CaseContextResolver = Callable[[str], dict[str, Any]]
@@ -191,6 +346,7 @@ class InMemoryDriftStore:
 
     def __init__(self) -> None:
         self._counters = DriftCounters()
+        self._seen_event_ids: set[str] = set()
 
     def record(
         self,
@@ -200,8 +356,14 @@ class InMemoryDriftStore:
         indexed: bool,
         incident_id: str,
         domain: str = "general",
+        event_id: str | None = None,
     ) -> None:
         _ = (incident_id, domain)
+        eid = (event_id or "").strip()
+        if eid:
+            if eid in self._seen_event_ids:
+                return
+            self._seen_event_ids.add(eid)
         self._counters.record(label, verified=verified, indexed=indexed)
 
     def snapshot(self) -> dict[str, int]:
@@ -209,7 +371,7 @@ class InMemoryDriftStore:
 
 
 class MongoDriftStore:
-    """Persistent MongoDB ``DriftStorePort`` surviving service restarts."""
+    """Persistent MongoDB ``DriftStorePort`` surviving service restarts with event dedup."""
 
     def __init__(
         self,
@@ -217,13 +379,26 @@ class MongoDriftStore:
         *,
         db_name: str = "ar_imms_core",
         collection_name: str = DEFAULT_DRIFT_COLLECTION,
+        dedup_collection_name: str = DEFAULT_DRIFT_DEDUP_COLLECTION,
         client: Any | None = None,
     ) -> None:
         if client is None:
             from pymongo import MongoClient  # lazy optional dependency
 
             client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
-        self._col = client[db_name][collection_name]
+        db = client[db_name]
+        self._col = db[collection_name]
+        self._dedup_col = db[dedup_collection_name]
+        try:
+            self._dedup_col.create_index("created_at", expireAfterSeconds=30 * 86400)
+        except Exception as exc:
+            logger.debug("Skipping TTL index setup on %s: %s", dedup_collection_name, exc)
+
+    def _is_duplicate_error(self, exc: Exception) -> bool:
+        if getattr(exc, "code", None) == 11000:
+            return True
+        name = type(exc).__name__.lower()
+        return "duplicatekey" in name or "duplicate" in str(exc).lower()
 
     def record(
         self,
@@ -233,8 +408,22 @@ class MongoDriftStore:
         indexed: bool,
         incident_id: str,
         domain: str = "general",
+        event_id: str | None = None,
     ) -> None:
-        _ = (incident_id, domain)
+        eid = (event_id or "").strip()
+        if eid:
+            try:
+                self._dedup_col.insert_one({
+                    "_id": eid,
+                    "incident_id": incident_id,
+                    "domain": domain,
+                    "created_at": datetime.now(timezone.utc),
+                })
+            except Exception as exc:
+                if self._is_duplicate_error(exc):
+                    logger.info("Skipping duplicate drift event_id=%s incident=%s", eid, incident_id)
+                    return
+                raise
         inc: dict[str, int] = {}
         if label in {"accurate", "false_positive", "wrong_rca", "unhelpful_checklist"}:
             inc[label] = 1
@@ -289,12 +478,26 @@ class FeedbackFlywheelConsumer:
     drift: DriftCounters = field(default_factory=DriftCounters)
     drift_store: DriftStorePort | None = None
 
-    def _record_drift(self, label: str, *, verified: bool, indexed: bool, incident_id: str) -> None:
+    def _record_drift(
+        self,
+        label: str,
+        *,
+        verified: bool,
+        indexed: bool,
+        incident_id: str,
+        domain: str = "general",
+        event_id: str | None = None,
+    ) -> None:
         self.drift.record(label, verified=verified, indexed=indexed)
         if self.drift_store is not None:
             try:
                 self.drift_store.record(
-                    label=label, verified=verified, indexed=indexed, incident_id=incident_id
+                    label=label,
+                    verified=verified,
+                    indexed=indexed,
+                    incident_id=incident_id,
+                    domain=domain,
+                    event_id=event_id,
                 )
             except Exception as exc:
                 logger.warning("Persistent drift store record failed: %s", exc)
@@ -311,10 +514,21 @@ class FeedbackFlywheelConsumer:
         resolution_time_minutes: int | None = None,
     ) -> FeedbackOutcome:
         """Process one feedback event, update drift counters, and index if verified."""
+        event_id = (
+            str(raw_event.get("event_id") or "").strip() or None
+            if isinstance(raw_event, dict)
+            else None
+        )
         feedback = parse_feedback_event(raw_event)
 
         if not feedback.verified_by_engineer:
-            self._record_drift(feedback.label, verified=False, indexed=False, incident_id=feedback.incident_id)
+            self._record_drift(
+                feedback.label,
+                verified=False,
+                indexed=False,
+                incident_id=feedback.incident_id,
+                event_id=event_id,
+            )
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -325,7 +539,13 @@ class FeedbackFlywheelConsumer:
             )
 
         if feedback.label == "false_positive":
-            self._record_drift(feedback.label, verified=True, indexed=False, incident_id=feedback.incident_id)
+            self._record_drift(
+                feedback.label,
+                verified=True,
+                indexed=False,
+                incident_id=feedback.incident_id,
+                event_id=event_id,
+            )
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -337,7 +557,13 @@ class FeedbackFlywheelConsumer:
 
         root_cause = (feedback.confirmed_root_cause or "").strip()
         if not root_cause:
-            self._record_drift(feedback.label, verified=True, indexed=False, incident_id=feedback.incident_id)
+            self._record_drift(
+                feedback.label,
+                verified=True,
+                indexed=False,
+                incident_id=feedback.incident_id,
+                event_id=event_id,
+            )
             return FeedbackOutcome(
                 incident_id=feedback.incident_id,
                 label=feedback.label,
@@ -376,10 +602,21 @@ class FeedbackFlywheelConsumer:
                 or notes
                 or f"Incident {feedback.incident_id} ({feedback.label})"
             )
+        ctx_domain = str(resolved_ctx.get("domain") or "").strip().lower()
+        resolved_domain: KnowledgeDomain = (
+            ctx_domain  # type: ignore[assignment]
+            if ctx_domain in _VALID_KNOWLEDGE_DOMAINS and ctx_domain != "general"
+            else infer_knowledge_domain(
+                f"{merged_summary} {root_cause} {' '.join(feedback.effective_steps)}",
+                asset_type=resolved_asset_type,
+                service=resolved_service,
+            )
+        )
         case = IncidentCaseV1(
             incident_id=feedback.incident_id,
             asset_type=resolved_asset_type,
             service=resolved_service,
+            domain=resolved_domain,
             rack_zone=resolved_ctx.get("rack_zone", rack_zone),
             env=str(resolved_ctx.get("env") or env),
             symptoms_summary=merged_summary,
@@ -398,7 +635,14 @@ class FeedbackFlywheelConsumer:
             self.golden_archive_cb(feedback, case)
             archived = True
 
-        self._record_drift(feedback.label, verified=True, indexed=True, incident_id=feedback.incident_id)
+        self._record_drift(
+            feedback.label,
+            verified=True,
+            indexed=True,
+            incident_id=feedback.incident_id,
+            domain=resolved_domain,
+            event_id=event_id,
+        )
         return FeedbackOutcome(
             incident_id=feedback.incident_id,
             label=feedback.label,

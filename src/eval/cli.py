@@ -92,7 +92,88 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--alias", default="production", choices=["shadow", "canary", "production"])
     p_rb.add_argument("--target-release-id", required=True)
 
+    p_rag = sub.add_parser("eval-rag-chat", help="Run smoke or hard RAG & live chat benchmark")
+    p_rag.add_argument("--suite", default="hard", choices=["smoke", "hard"])
+    p_rag.add_argument("--mode", default="offline", choices=["offline", "live"])
+    p_rag.add_argument("--runbooks-dir", default="definitions/runbooks")
+    p_rag.add_argument("--synthetic-cases", default="definitions/eval/synthetic_incident_cases_v1.json")
+    p_rag.add_argument("--distractors", default="definitions/eval/distractor_cases_v1.json")
+    p_rag.add_argument("--embedder", default="local_hash")
+    p_rag.add_argument("--sre-url", default="http://127.0.0.1:18090")
+    p_rag.add_argument("--dispatch-token", default="")
+    p_rag.add_argument("--delay-s", type=float, default=0.5)
+    p_rag.add_argument("--timeout-s", type=float, default=60.0)
+    p_rag.add_argument("--limit", type=int, default=0)
+    p_rag.add_argument("--report-out", default="")
+    p_rag.add_argument("--json-out", default="")
+
+    p_exp = sub.add_parser("export-flywheel-golden", help="Export verified incident_cases from Qdrant")
+    p_exp.add_argument("--qdrant-url", default=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"))
+    p_exp.add_argument("--collection", default="incident_cases")
+    p_exp.add_argument("--out-dir", default=".local-data/flywheel-export")
+
     args = parser.parse_args(argv)
+    if args.cmd == "export-flywheel-golden":
+        from eval.golden.flywheel_export import export_verified_cases
+
+        summary = export_verified_cases(
+            qdrant_url=args.qdrant_url,
+            collection=args.collection,
+            out_dir=Path(args.out_dir),
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.cmd == "eval-rag-chat":
+        from eval.golden.rag_chat_benchmark import (
+            render_benchmark_markdown,
+            run_live_chat_benchmark,
+            run_offline_benchmark,
+        )
+
+        golden_file = (
+            Path("definitions/eval/golden_rag_chat_v1.json")
+            if args.suite == "smoke"
+            else Path("definitions/eval/golden_rag_chat_hard_v1.json")
+        )
+        distractor_path = Path(args.distractors) if args.suite == "hard" else None
+        lim = args.limit if args.limit > 0 else None
+        if args.mode == "offline":
+            report = run_offline_benchmark(
+                suite=args.suite,
+                runbooks_dir=Path(args.runbooks_dir),
+                synthetic_cases_path=Path(args.synthetic_cases),
+                golden_path=golden_file,
+                distractor_cases_path=distractor_path,
+                embedder_provider=args.embedder,
+                limit=lim,
+            )
+        else:
+            token = args.dispatch_token or os.environ.get("SRE_AGENT_DISPATCH_TOKEN", "")
+            report = run_live_chat_benchmark(
+                suite=args.suite,
+                sre_url=args.sre_url,
+                runbooks_dir=Path(args.runbooks_dir),
+                synthetic_cases_path=Path(args.synthetic_cases),
+                golden_path=golden_file,
+                distractor_cases_path=distractor_path,
+                dispatch_token=token,
+                delay_s=args.delay_s,
+                timeout_s=args.timeout_s,
+                limit=lim,
+            )
+        md = render_benchmark_markdown(report)
+        if args.report_out:
+            out_md = Path(args.report_out)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(md, encoding="utf-8")
+        if args.json_out:
+            out_json = Path(args.json_out)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(md)
+        return 0
+
     if args.cmd in {"eval-snapshots", "promote", "rollback"}:
         store = LocalFSStore(args.data_root)
         if args.cmd == "eval-snapshots":
