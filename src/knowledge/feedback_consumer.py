@@ -12,6 +12,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from contracts.v1 import DriftStorePort, IncidentCaseV1, OperatorFeedbackV1
@@ -26,6 +27,101 @@ DEFAULT_DRIFT_COLLECTION = "ai_feedback_drift_counters"
 
 GoldenArchiveCallback = Callable[[OperatorFeedbackV1, IncidentCaseV1], None]
 CaseContextResolver = Callable[[str], dict[str, Any]]
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def build_incident_context_resolver(
+    core_client: Any,
+    *,
+    env: str = "prod",
+) -> CaseContextResolver:
+    """Build a read-only ``CaseContextResolver`` backed by ``core-backend`` SRE APIs."""
+
+    def _resolve(incident_id: str) -> dict[str, Any]:
+        try:
+            detail = core_client.get_incident(incident_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve incident context for feedback incident=%s: %s",
+                incident_id,
+                exc,
+            )
+            return {}
+        if not isinstance(detail, dict):
+            return {}
+
+        title = str(detail.get("title") or "").strip()
+        severity = str(detail.get("severity") or "").strip().upper()
+        status = str(detail.get("status") or "").strip().upper()
+        rack_id = str(detail.get("rack_id") or "").strip() or None
+        resolution_summary = str(detail.get("resolution_summary") or "").strip()
+
+        alert_names: list[str] = []
+        service: str | None = None
+        raw_alerts = detail.get("alerts")
+        if isinstance(raw_alerts, list):
+            for alert in raw_alerts:
+                if not isinstance(alert, dict):
+                    continue
+                labels = alert.get("labels") if isinstance(alert.get("labels"), dict) else {}
+                if service is None:
+                    svc = str(labels.get("service_name") or labels.get("service") or "").strip()
+                    if svc:
+                        service = svc
+                name = str(labels.get("alertname") or alert.get("rule_uid") or "").strip()
+                sig = str(alert.get("signal_class") or "").strip()
+                descriptor = f"{name} ({sig})" if name and sig else (name or sig)
+                if descriptor and descriptor not in alert_names:
+                    alert_names.append(descriptor)
+                if len(alert_names) >= 5:
+                    break
+
+        parts: list[str] = []
+        if title:
+            parts.append(f"[{severity}] {title}" if severity else title)
+        elif severity:
+            parts.append(f"[{severity}]")
+        if alert_names:
+            parts.append(f"Alerts: {', '.join(alert_names)}")
+        if resolution_summary:
+            parts.append(f"Resolution: {resolution_summary}")
+
+        symptoms = ". ".join(parts).strip()
+        if len(symptoms) > 1000:
+            symptoms = symptoms[:997].rstrip() + "..."
+
+        resolution_time_minutes: int | None = None
+        if status in {"RESOLVED", "CLOSED"}:
+            opened_dt = _parse_iso_datetime(detail.get("opened_at"))
+            updated_dt = _parse_iso_datetime(detail.get("updated_at"))
+            if opened_dt is not None and updated_dt is not None and updated_dt >= opened_dt:
+                resolution_time_minutes = max(
+                    1, int((updated_dt - opened_dt).total_seconds() // 60)
+                )
+
+        resolved: dict[str, Any] = {"env": env}
+        if symptoms:
+            resolved["symptoms_summary"] = symptoms
+        if rack_id:
+            resolved["rack_zone"] = rack_id
+        if service:
+            resolved["service"] = service
+        if resolution_time_minutes is not None:
+            resolved["resolution_time_minutes"] = resolution_time_minutes
+        return resolved
+
+    return _resolve
 
 
 @dataclass(frozen=True)
@@ -250,24 +346,42 @@ class FeedbackFlywheelConsumer:
                 reason="missing_confirmed_root_cause",
             )
 
-        resolved_ctx = self.context_resolver(feedback.incident_id) if self.context_resolver else {}
+        resolved_ctx: dict[str, Any] = {}
+        if self.context_resolver is not None:
+            try:
+                candidate = self.context_resolver(feedback.incident_id)
+                if isinstance(candidate, dict):
+                    resolved_ctx = candidate
+            except Exception as exc:
+                logger.warning(
+                    "Context resolver failed for feedback incident=%s: %s",
+                    feedback.incident_id,
+                    exc,
+                )
         resolved_asset_type = (
             str(resolved_ctx.get("asset_type") or feedback.asset_type or asset_type).strip()
             or "SERVER"
         )
         resolved_service = resolved_ctx.get("service") or feedback.service or service
+        base_summary = str(
+            resolved_ctx.get("symptoms_summary") or symptoms_summary or ""
+        ).strip()
+        notes = (feedback.notes or "").strip()
+        if base_summary and notes and notes.lower() not in base_summary.lower():
+            merged_summary = f"{base_summary} | Engineer notes: {notes}"[:1200]
+        else:
+            merged_summary = (
+                base_summary
+                or notes
+                or f"Incident {feedback.incident_id} ({feedback.label})"
+            )
         case = IncidentCaseV1(
             incident_id=feedback.incident_id,
             asset_type=resolved_asset_type,
             service=resolved_service,
             rack_zone=resolved_ctx.get("rack_zone", rack_zone),
             env=str(resolved_ctx.get("env") or env),
-            symptoms_summary=str(
-                resolved_ctx.get("symptoms_summary")
-                or symptoms_summary
-                or feedback.notes
-                or f"Incident {feedback.incident_id} ({feedback.label})"
-            ),
+            symptoms_summary=merged_summary,
             confirmed_root_cause=root_cause,
             effective_steps=list(feedback.effective_steps),
             resolution_time_minutes=resolved_ctx.get(

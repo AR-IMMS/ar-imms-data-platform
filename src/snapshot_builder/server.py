@@ -38,6 +38,7 @@ from knowledge.feedback_consumer import (
     FeedbackFlywheelConsumer,
     InMemoryDriftStore,
     MongoDriftStore,
+    build_incident_context_resolver,
     subscribe_feedback_nats,
 )
 from knowledge.indexer import KnowledgeIndexer
@@ -305,6 +306,14 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             consumer = FeedbackFlywheelConsumer(
                 indexer=KnowledgeIndexer(qdrant_url=_QDRANT_URL, embedder=_EMBEDDER),
                 collection=os.environ.get("QDRANT_INCIDENTS_COLLECTION", "incident_cases"),
+                context_resolver=(
+                    build_incident_context_resolver(
+                        _CORE_CLIENT,
+                        env=os.environ.get("ARIMMS_ENV", "prod"),
+                    )
+                    if _CORE_CLIENT is not None
+                    else None
+                ),
                 drift_store=_DRIFT_STORE,
             )
             nc = await subscribe_feedback_nats(
