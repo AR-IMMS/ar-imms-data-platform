@@ -132,6 +132,7 @@ def test_create_web_search_provider_from_env(monkeypatch: Any) -> None:
     monkeypatch.delenv("WEB_SEARCH_PROVIDERS", raising=False)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     default_provider = create_web_search_provider_from_env()
     assert isinstance(default_provider, CachedFallbackWebSearchProvider)
     assert default_provider.provider_name == "duckduckgo"
@@ -155,6 +156,15 @@ def test_create_web_search_provider_from_env(monkeypatch: Any) -> None:
     searxng_provider = create_web_search_provider_from_env()
     assert isinstance(searxng_provider, CachedFallbackWebSearchProvider)
     assert searxng_provider.provider_name == "searxng"
+
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "gemini_search")
+    monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert create_web_search_provider_from_env() is None
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-secret")
+    gemini_provider = create_web_search_provider_from_env()
+    assert isinstance(gemini_provider, CachedFallbackWebSearchProvider)
+    assert gemini_provider.provider_name == "gemini_search"
 
 
 def test_harness_emits_web_and_internal_citations_and_resolves_asset_names() -> None:
@@ -277,15 +287,145 @@ def test_create_web_search_provider_env_auto_fallback_chain(monkeypatch: Any) ->
     from ai_runtime.web_search import CachedFallbackWebSearchProvider
 
     monkeypatch.delenv("WEB_SEARCH_PROVIDERS", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "duckduckgo")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test-secret")
+    ddg_gemini = create_web_search_provider_from_env()
+    assert isinstance(ddg_gemini, CachedFallbackWebSearchProvider)
+    assert ddg_gemini.provider_name == "duckduckgo+gemini_search"
+
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
     monkeypatch.setenv("SEARXNG_BASE_URL", "http://searxng.local:8080")
     wrapped = create_web_search_provider_from_env()
     assert isinstance(wrapped, CachedFallbackWebSearchProvider)
-    assert wrapped.provider_name == "duckduckgo+tavily+searxng"
+    assert wrapped.provider_name == "duckduckgo+tavily+searxng+gemini_search"
 
-    monkeypatch.setenv("WEB_SEARCH_PROVIDERS", "searxng,duckduckgo")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDERS", "gemini_search,duckduckgo")
     custom = create_web_search_provider_from_env()
     assert isinstance(custom, CachedFallbackWebSearchProvider)
-    assert custom.provider_name == "searxng+duckduckgo"
+    assert custom.provider_name == "gemini_search+duckduckgo"
+
+
+def test_parse_gemini_grounding_results_domain_snippets_and_safety() -> None:
+    from ai_runtime.web_search import parse_gemini_grounding_results
+
+    payload = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "Fallback summary from Gemini."}]},
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {
+                            "web": {
+                                "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AAA",
+                                "title": "www.postgresql.org",
+                            }
+                        },
+                        {
+                            "web": {
+                                "uri": "javascript:alert(1)",
+                                "title": "evil.example",
+                            }
+                        },
+                        {
+                            "web": {
+                                "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AAA",
+                                "title": "duplicate.example",
+                            }
+                        },
+                        {
+                            "web": {
+                                "uri": "https://kubernetes.io/docs/concepts/",
+                                "title": "Kubernetes Documentation",
+                            }
+                        },
+                    ],
+                    "groundingSupports": [
+                        {
+                            "segment": {"text": "Raise max_connections or use PgBouncer."},
+                            "groundingChunkIndices": [0],
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    hits = parse_gemini_grounding_results(payload, max_results=5)
+    assert len(hits) == 2
+    assert hits[0].domain == "postgresql.org"
+    assert hits[0].url == "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AAA"
+    assert hits[0].snippet == "Raise max_connections or use PgBouncer."
+    assert hits[0].provider == "gemini_search"
+    assert hits[1].domain == "kubernetes.io"
+    assert hits[1].snippet == "Fallback summary from Gemini."
+
+
+def test_gemini_grounding_provider_header_payload_and_secret_free_error(monkeypatch: Any) -> None:
+    import io
+    import json
+    from urllib.error import HTTPError
+
+    import ai_runtime.web_search as ws_mod
+    from ai_runtime.web_search import GeminiGroundingWebSearchProvider
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": "Grounded answer."}]},
+                            "groundingMetadata": {
+                                "groundingChunks": [
+                                    {
+                                        "web": {
+                                            "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/XYZ",
+                                            "title": "docs.docker.com",
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeResp:
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    monkeypatch.setattr(ws_mod, "urlopen", _fake_urlopen)
+    secret = "AIza-SUPER-SECRET-TOKEN"
+    provider = GeminiGroundingWebSearchProvider(secret, model="gemini-2.5-flash", timeout_s=15.0)
+    hits = provider.search("docker oom killed 137", max_results=3)
+
+    assert len(hits) == 1
+    assert hits[0].domain == "docs.docker.com"
+    assert secret not in captured["url"]
+    assert captured["headers"].get("x-goog-api-key") == secret
+    assert captured["body"]["tools"] == [{"google_search": {}}]
+    assert captured["timeout"] == 15.0
+
+    def _fail_urlopen(req: Any, timeout: float = 0) -> Any:
+        raise HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"quota"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ws_mod, "urlopen", _fail_urlopen)
+    try:
+        provider.search("docker oom killed 137")
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        assert "HTTP 429" in str(exc)
+        assert secret not in str(exc)
 

@@ -4,6 +4,9 @@ Configured via ``WEB_SEARCH_PROVIDER``:
 - ``duckduckgo`` / ``ddg`` (default): free HTML search, no API key required.
 - ``tavily``: Tavily Search API (requires ``TAVILY_API_KEY``).
 - ``searxng``: self-hosted SearXNG JSON API (requires ``SEARXNG_BASE_URL``).
+- ``gemini_search`` / ``gemini`` / ``google_search``: Gemini built-in Google
+  Search grounding (requires ``GEMINI_API_KEY``; optional
+  ``GEMINI_SEARCH_MODEL``, ``GEMINI_MODEL``, ``GEMINI_BASE_URL``).
 - ``none`` / ``disabled`` / ``off``: disables web search completely.
 """
 
@@ -344,6 +347,145 @@ class SearxngWebSearchProvider:
         return out
 
 
+def parse_gemini_grounding_results(data: Any, *, max_results: int = 5) -> list[WebSearchResult]:
+    """Extract normalized ``WebSearchResult`` items from Gemini grounding metadata."""
+    if not isinstance(data, dict):
+        return []
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return []
+    candidate = candidates[0]
+    grounding = candidate.get("groundingMetadata")
+    if not isinstance(grounding, dict):
+        return []
+
+    raw_chunks = grounding.get("groundingChunks")
+    if not isinstance(raw_chunks, list) or not raw_chunks:
+        return []
+
+    fallback_text = ""
+    content = candidate.get("content")
+    if isinstance(content, dict) and isinstance(content.get("parts"), list):
+        fallback_text = " ".join(
+            str(part.get("text") or "").strip()
+            for part in content["parts"]
+            if isinstance(part, dict) and part.get("text")
+        ).strip()
+
+    snippets_by_idx: dict[int, list[str]] = {}
+    raw_supports = grounding.get("groundingSupports")
+    if isinstance(raw_supports, list):
+        for support in raw_supports:
+            if not isinstance(support, dict):
+                continue
+            seg = support.get("segment")
+            text = str(seg.get("text") or "").strip() if isinstance(seg, dict) else ""
+            indices = support.get("groundingChunkIndices")
+            if not text or not isinstance(indices, list):
+                continue
+            for idx in indices:
+                if isinstance(idx, int) and not isinstance(idx, bool):
+                    snippets_by_idx.setdefault(idx, []).append(text)
+
+    limit = max(1, min(10, int(max_results)))
+    out: list[WebSearchResult] = []
+    seen: set[str] = set()
+    for idx, chunk in enumerate(raw_chunks):
+        if not isinstance(chunk, dict):
+            continue
+        web = chunk.get("web")
+        if not isinstance(web, dict):
+            continue
+        hit_url = _clean_http_url(str(web.get("uri") or ""))
+        if not hit_url or hit_url in seen:
+            continue
+        raw_title = str(web.get("title") or "").strip()
+        title = raw_title[:240] if raw_title else (_extract_domain(hit_url) or hit_url[:240])
+        domain = _extract_domain(hit_url)
+        if (
+            domain == "vertexaisearch.cloud.google.com"
+            and "." in raw_title
+            and " " not in raw_title
+            and "/" not in raw_title
+        ):
+            clean_title_host = raw_title.lower().strip(".")
+            domain = (
+                clean_title_host[4:]
+                if clean_title_host.startswith("www.")
+                else clean_title_host
+            )
+        snippet_parts = snippets_by_idx.get(idx) or []
+        snippet = (" ".join(snippet_parts) if snippet_parts else fallback_text).strip()[:400]
+        seen.add(hit_url)
+        out.append(
+            WebSearchResult(
+                title=title,
+                url=hit_url,
+                snippet=snippet,
+                domain=domain,
+                provider="gemini_search",
+            )
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+class GeminiGroundingWebSearchProvider:
+    """Gemini built-in Google Search grounding adapter (reuses ``GEMINI_API_KEY``)."""
+
+    provider_name = "gemini_search"
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = "gemini-2.5-flash",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        timeout_s: float = 15.0,
+    ) -> None:
+        self._api_key = api_key
+        self.model = model.strip() or "gemini-2.5-flash"
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+
+    def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        limit = max(1, min(10, int(max_results)))
+        url = f"{self.base_url}/models/{self.model}:generateContent"
+        prompt = (
+            "Find official documentation and authoritative troubleshooting sources for: "
+            f"{cleaned}. Return a concise 2-3 sentence factual summary grounded in web sources."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 320},
+        }
+        req = Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": self._api_key,
+                "User-Agent": _DEFAULT_USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+                data: Any = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
+        except HTTPError as exc:
+            raise RuntimeError(f"Gemini search failed: HTTP {exc.code}") from None
+        except (URLError, TimeoutError) as exc:
+            raise RuntimeError(f"Gemini search failed: {type(exc).__name__}") from None
+
+        return parse_gemini_grounding_results(data, max_results=limit)
+
+
 class CachedFallbackWebSearchProvider:
     """Wraps ordered search providers with TTL cache and per-provider circuit breaker."""
 
@@ -450,6 +592,25 @@ def _instantiate_single_provider(name: str, timeout_s: float) -> WebSearchProvid
         if not base_url:
             return None
         return SearxngWebSearchProvider(base_url=base_url, timeout_s=timeout_s)
+    if name in {"gemini_search", "gemini", "google_search"}:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            return None
+        model = (
+            os.environ.get("GEMINI_SEARCH_MODEL")
+            or os.environ.get("GEMINI_MODEL")
+            or "gemini-2.5-flash"
+        ).strip()
+        base_url = (
+            os.environ.get("GEMINI_BASE_URL")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        ).strip()
+        return GeminiGroundingWebSearchProvider(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            timeout_s=max(timeout_s, 15.0),
+        )
     logger.warning("Unknown web search provider %r; skipping.", name)
     return None
 
@@ -481,14 +642,19 @@ def create_web_search_provider_from_env() -> WebSearchProviderPort | None:
             return None
         names = [primary]
         # Auto-append configured backups so DuckDuckGo rate-limits fall back transparently.
-        for backup in ("tavily", "searxng"):
+        for backup in ("tavily", "searxng", "gemini_search"):
             if backup not in names:
                 names.append(backup)
 
     providers: list[WebSearchProviderPort] = []
     seen: set[str] = set()
     for name in names:
-        canonical = "duckduckgo" if name == "ddg" else name
+        if name == "ddg":
+            canonical = "duckduckgo"
+        elif name in {"gemini", "google_search"}:
+            canonical = "gemini_search"
+        else:
+            canonical = name
         if canonical in seen or canonical in {"none", "disabled", "off"}:
             continue
         seen.add(canonical)
